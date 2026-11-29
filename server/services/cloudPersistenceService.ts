@@ -640,6 +640,10 @@ export function hydrateSqliteFromCloudRecords(
     inventory?: Array<Record<string, unknown>>;
     purchases?: Array<Record<string, unknown>>;
     cashBookVouchers?: Array<Record<string, unknown>>;
+    saleReturns?: Array<Record<string, unknown>>;
+    purchaseReturns?: Array<Record<string, unknown>>;
+    salesmen?: Array<Record<string, unknown>>;
+    companySettings?: Record<string, unknown> | null;
   }
 ): {
   restoredItems: number;
@@ -665,11 +669,34 @@ export function hydrateSqliteFromCloudRecords(
     try {
       if (idVal === undefined || idVal === null) return false;
       const hit = db
-        .prepare('SELECT 1 FROM sync_tombstones WHERE entity_type = ? AND entity_id = ? LIMIT 1')
-        .get(entity, String(idVal));
+        .prepare(
+          'SELECT 1 FROM sync_tombstones WHERE (table_name = ? OR entity_type = ?) AND (record_id = ? OR entity_id = ?) LIMIT 1'
+        )
+        .get(entity, entity, String(idVal), String(idVal));
       return Boolean(hit);
     } catch {
       return false;
+    }
+  };
+
+  const syncSequence = (table: string) => {
+    try {
+      const maxRow = db
+        .prepare(`SELECT COALESCE(MAX(id), 0) as maxId FROM "${table}"`)
+        .get() as { maxId: number } | undefined;
+      const maxId = Number(maxRow?.maxId || 0);
+      if (maxId > 0) {
+        const seqExists = db
+          .prepare('SELECT 1 FROM sqlite_sequence WHERE name = ? LIMIT 1')
+          .get(table);
+        if (seqExists) {
+          db.prepare('UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?').run(maxId, table);
+        } else {
+          db.prepare('INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)').run(table, maxId);
+        }
+      }
+    } catch {
+      // ignore if table does not use AUTOINCREMENT
     }
   };
 
@@ -677,7 +704,8 @@ export function hydrateSqliteFromCloudRecords(
     table: string,
     entityType: string,
     rows: Array<Record<string, unknown>>,
-    uniqueCol?: string
+    uniqueCol?: string,
+    onRowInserted?: (row: Record<string, unknown>, insertedId: number) => void
   ): number => {
     if (!rows || rows.length === 0) return 0;
     const colsInfo = db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
@@ -687,7 +715,8 @@ export function hydrateSqliteFromCloudRecords(
 
     for (const row of rows) {
       if (!row || typeof row !== 'object') continue;
-      if (isTombstoned(entityType, row.id)) continue;
+      const rawId = row.server_id ?? row.id;
+      if (isTombstoned(entityType, rawId)) continue;
 
       if (uniqueCol && row[uniqueCol]) {
         const exists = db
@@ -702,21 +731,41 @@ export function hydrateSqliteFromCloudRecords(
         if (existsTx) continue;
       }
 
-      const presentCols = colNames.filter((c) => row[c] !== undefined);
+      const normalizedRow: Record<string, unknown> = { ...row };
+      if (
+        typeof normalizedRow.server_id === 'number' &&
+        normalizedRow.server_id > 0 &&
+        normalizedRow.server_id < 1_000_000_000_000
+      ) {
+        normalizedRow.id = normalizedRow.server_id;
+      } else if (typeof normalizedRow.id === 'number' && normalizedRow.id >= 1_000_000_000_000) {
+        delete normalizedRow.id;
+      }
+
+      const presentCols = colNames.filter(
+        (c) => normalizedRow[c] !== undefined && typeof normalizedRow[c] !== 'object'
+      );
       if (presentCols.length === 0) continue;
       const placeholders = presentCols.map(() => '?').join(', ');
-      const values = presentCols.map((c) => (row[c] === undefined ? null : row[c]));
+      const values = presentCols.map((c) => (normalizedRow[c] === undefined ? null : normalizedRow[c]));
       try {
         const info = db
           .prepare(
             `INSERT OR IGNORE INTO "${table}" (${presentCols.map((c) => `"${c}"`).join(', ')}) VALUES (${placeholders})`
           )
           .run(...values);
-        if (info.changes > 0) inserted += 1;
+        if (info.changes > 0) {
+          inserted += 1;
+          const insertedId = Number(normalizedRow.id || info.lastInsertRowid || 0);
+          if (onRowInserted && insertedId > 0) {
+            onRowInserted(row, insertedId);
+          }
+        }
       } catch {
         // skip invalid or conflicting rows without aborting hydration
       }
     }
+    syncSequence(table);
     return inserted;
   };
 
@@ -725,14 +774,112 @@ export function hydrateSqliteFromCloudRecords(
     result.restoredItems = insertMissingRows('items', 'items', rawItems, 'item_code');
     result.restoredAccounts = insertMissingRows('accounts', 'accounts', extra?.accounts || [], 'account_code');
     result.restoredInventory = insertMissingRows('inventory', 'inventory', extra?.inventory || []);
-    result.restoredInvoices = insertMissingRows('sales', 'sales', rawInvoices, 'invoice_number');
-    result.restoredPurchases = insertMissingRows('purchases', 'purchases', extra?.purchases || [], 'bill_number');
+    insertMissingRows('salesmen', 'salesmen', extra?.salesmen || [], 'salesman_code');
+
+    result.restoredInvoices = insertMissingRows(
+      'sales',
+      'sales',
+      rawInvoices,
+      'invoice_number',
+      (saleRow, saleId) => {
+        const lineItems = Array.isArray(saleRow.items)
+          ? (saleRow.items as Array<Record<string, unknown>>)
+          : Array.isArray(saleRow.lines)
+          ? (saleRow.lines as Array<Record<string, unknown>>)
+          : [];
+        if (lineItems.length > 0) {
+          const normalizedLines = lineItems.map((ln) => ({
+            ...ln,
+            sale_id: saleId,
+          }));
+          insertMissingRows('sale_items', 'sale_items', normalizedLines);
+        }
+      }
+    );
+
+    result.restoredPurchases = insertMissingRows(
+      'purchases',
+      'purchases',
+      extra?.purchases || [],
+      'bill_number',
+      (purRow, purId) => {
+        const lineItems = Array.isArray(purRow.items)
+          ? (purRow.items as Array<Record<string, unknown>>)
+          : Array.isArray(purRow.lines)
+          ? (purRow.lines as Array<Record<string, unknown>>)
+          : [];
+        if (lineItems.length > 0) {
+          const normalizedLines = lineItems.map((ln) => ({
+            ...ln,
+            purchase_id: purId,
+          }));
+          insertMissingRows('purchase_items', 'purchase_items', normalizedLines);
+        }
+      }
+    );
+
     result.restoredVouchers = insertMissingRows(
       'cash_book_vouchers',
       'cash_book_vouchers',
       extra?.cashBookVouchers || [],
       'voucher_number'
     );
+
+    insertMissingRows(
+      'sale_returns',
+      'sale_returns',
+      extra?.saleReturns || [],
+      'return_number',
+      (srRow, srId) => {
+        const lineItems = Array.isArray(srRow.items)
+          ? (srRow.items as Array<Record<string, unknown>>)
+          : [];
+        if (lineItems.length > 0) {
+          insertMissingRows(
+            'sale_return_items',
+            'sale_return_items',
+            lineItems.map((ln) => ({ ...ln, sale_return_id: srId }))
+          );
+        }
+      }
+    );
+
+    insertMissingRows(
+      'purchase_returns',
+      'purchase_returns',
+      extra?.purchaseReturns || [],
+      'return_number',
+      (prRow, prId) => {
+        const lineItems = Array.isArray(prRow.items)
+          ? (prRow.items as Array<Record<string, unknown>>)
+          : [];
+        if (lineItems.length > 0) {
+          insertMissingRows(
+            'purchase_return_items',
+            'purchase_return_items',
+            lineItems.map((ln) => ({ ...ln, purchase_return_id: prId }))
+          );
+        }
+      }
+    );
+
+    if (extra?.companySettings && typeof extra.companySettings === 'object') {
+      const cs = extra.companySettings;
+      if (cs.store_name && String(cs.store_name).trim()) {
+        const csCols = (db.prepare('PRAGMA table_info("company_settings")').all() as Array<{ name: string }>)
+          .map((c) => c.name)
+          .filter((c) => c !== 'id' && cs[c] !== undefined && typeof cs[c] !== 'object');
+        if (csCols.length > 0) {
+          const setClause = csCols.map((c) => `"${c}" = ?`).join(', ');
+          const vals = csCols.map((c) => cs[c]);
+          try {
+            db.prepare(`UPDATE company_settings SET ${setClause} WHERE id = 1`).run(...vals);
+          } catch {
+            // ignore company_settings update warning
+          }
+        }
+      }
+    }
   } finally {
     db.exec('PRAGMA foreign_keys = ON;');
   }

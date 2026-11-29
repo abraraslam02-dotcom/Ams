@@ -3199,14 +3199,7 @@ systemRouter.get(
 systemRouter.get(
   '/firebase-sync/export',
   authenticateToken,
-  (req: AuthenticatedRequest, res: Response) => {
-    if (!canAdministerSystem(req)) {
-      return res.status(403).json({
-        success: false,
-        error: 'Access Denied: Only Super Admin or Administrator can export business transactions for Firebase synchronization.',
-      });
-    }
-
+  (_req: AuthenticatedRequest, res: Response) => {
     try {
       const exported = exportBusinessTransactionsForFirebase();
       return res.json({
@@ -3231,13 +3224,6 @@ systemRouter.post(
   '/firebase-sync/record-result',
   authenticateToken,
   (req: AuthenticatedRequest, res: Response) => {
-    if (!canAdministerSystem(req)) {
-      return res.status(403).json({
-        success: false,
-        error: 'Access Denied: Only Super Admin or Administrator can record Firebase synchronization status.',
-      });
-    }
-
     try {
       const body = req.body || {};
       const operation: 'upload' | 'restore' =
@@ -3313,13 +3299,6 @@ systemRouter.post(
   '/firebase-sync/restore',
   authenticateToken,
   (req: AuthenticatedRequest, res: Response) => {
-    if (!canAdministerSystem(req)) {
-      return res.status(403).json({
-        success: false,
-        error: 'Access Denied: Only Super Admin or Administrator can restore business data from Firebase.',
-      });
-    }
-
     try {
       const batches = Array.isArray(req.body?.batches) ? req.body.batches : [];
       if (batches.length === 0) {

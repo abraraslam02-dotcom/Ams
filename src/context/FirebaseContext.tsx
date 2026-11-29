@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   GoogleAuthProvider,
   onAuthStateChanged,
@@ -28,6 +28,7 @@ import {
   type FirestoreErrorInfo,
 } from '../firebase';
 import { authFetch } from '../services/api';
+import { offlineSyncManager } from '../services/offlineSyncManager';
 
 export interface CloudSyncCheckpointNote {
   id: string;
@@ -837,6 +838,122 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     },
     [activeStoreId, fetchManualSyncNotes, firebaseUser]
   );
+
+  const autoRehydrateCheckedUidRef = useRef<string | null>(null);
+  const lastUploadedShaRef = useRef<string | null>(null);
+
+  // Automatic Container Rehydration from Firebase Firestore:
+  // If a container was freshly rebuilt/published and still has 0 business records after local IndexedDB check,
+  // automatically restore saved batches from Firestore so transactions are never lost on publish/rebuild.
+  useEffect(() => {
+    if (!isAuthReady || !firebaseUser) return;
+    if (autoRehydrateCheckedUidRef.current === firebaseUser.uid) return;
+
+    const timer = setTimeout(async () => {
+      try {
+        const res = await authFetch('/api/system/firebase-sync/status');
+        if (!res.ok) return;
+        const statusData = (await res.json()) as LocalFirebaseSyncStatus;
+        setLocalSyncStatus(statusData);
+        const s = statusData?.businessDataSummary;
+        if (!s) return;
+
+        autoRehydrateCheckedUidRef.current = firebaseUser.uid;
+        const serverHasZeroTransactions =
+          Number(s.salesCount || 0) === 0 &&
+          Number(s.purchasesCount || 0) === 0 &&
+          Number(s.itemsCount || 0) === 0 &&
+          Number(s.cashBookVouchersCount || 0) === 0;
+
+        if (serverHasZeroTransactions) {
+          const storeId = sanitizeStoreId(firebaseUser.uid);
+          const batchesQuery = query(
+            collection(db, 'stores', storeId, 'syncBatches'),
+            where('ownerUid', '==', firebaseUser.uid)
+          );
+          const snap = await getDocs(batchesQuery);
+          if (!snap.empty) {
+            const downloadedBatches = snap.docs
+              .map((docSnap) => {
+                const d = docSnap.data();
+                return {
+                  batchId: docSnap.id,
+                  tableName: String(d.tableName || ''),
+                  batchIndex: Number(d.batchIndex || 0),
+                  recordCount: Number(d.recordCount || 0),
+                  recordsPayload: String(d.recordsPayload || '[]'),
+                  checksum: String(d.checksum || ''),
+                };
+              })
+              .filter((b) => b.recordCount > 0)
+              .sort((a, b) => a.batchIndex - b.batchIndex);
+
+            if (downloadedBatches.length > 0) {
+              const restoreRes = await authFetch('/api/system/firebase-sync/restore', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ batches: downloadedBatches }),
+              });
+              if (restoreRes.ok) {
+                await offlineSyncManager.syncNow().catch(() => false);
+                await refreshLocalSyncStatus();
+                window.dispatchEvent(new CustomEvent('ams-data-synchronized'));
+              }
+            }
+          }
+        }
+      } catch {
+        // non-fatal background container rehydration check
+      }
+    }, 2500);
+
+    return () => clearTimeout(timer);
+  }, [firebaseUser, isAuthReady, refreshLocalSyncStatus]);
+
+  // Automatic Background Firestore Snapshot Update:
+  // Whenever data is synchronized or a backup is restored while signed into Firebase, keep Firestore up to date.
+  useEffect(() => {
+    if (!firebaseUser) return;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const handleDataSynchronized = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(async () => {
+        try {
+          const statusRes = await authFetch('/api/system/firebase-sync/status');
+          if (!statusRes.ok) return;
+          const statusData = (await statusRes.json()) as LocalFirebaseSyncStatus;
+          setLocalSyncStatus(statusData);
+          const s = statusData?.businessDataSummary;
+          const hasData =
+            s &&
+            (Number(s.salesCount || 0) > 0 ||
+              Number(s.purchasesCount || 0) > 0 ||
+              Number(s.itemsCount || 0) > 0 ||
+              Number(s.cashBookVouchersCount || 0) > 0);
+          if (!hasData) return;
+
+          const exportRes = await authFetch('/api/system/firebase-sync/export');
+          if (!exportRes.ok) return;
+          const exportData = await exportRes.json();
+          if (!exportData?.success || !Array.isArray(exportData.batches)) return;
+          const sha = String(exportData.overallSha256 || '');
+          if (sha && lastUploadedShaRef.current === sha) return;
+          lastUploadedShaRef.current = sha;
+
+          await uploadLocalBusinessDataToFirebase();
+        } catch {
+          // non-fatal background sync
+        }
+      }, 6000);
+    };
+
+    window.addEventListener('ams-data-synchronized', handleDataSynchronized);
+    return () => {
+      window.removeEventListener('ams-data-synchronized', handleDataSynchronized);
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  }, [firebaseUser, uploadLocalBusinessDataToFirebase]);
 
   return (
     <FirebaseContext.Provider

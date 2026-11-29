@@ -249,13 +249,13 @@ export const UrduSalesInvoicePrintModal: React.FC<UrduSalesInvoicePrintModalProp
 
   const rawStoreName = moreOptions?.store_name || settings?.store_name || 'ABRAR MEDICAL STORE';
   const rawStoreAddress =
-    moreOptions?.address || settings?.address || 'Main Commercial Market, Daulatpur';
+    moreOptions?.address || settings?.address || 'Main ROAD, Daulatpur';
   const storeNameUrdu = formatStoreNameUrdu(rawStoreName);
   const storeAddressUrdu = formatStoreAddressUrdu(rawStoreAddress);
-  const storePhone = moreOptions?.phone || settings?.phone || '+92 42 35789000';
+  const storePhone = moreOptions?.phone || settings?.phone || '+92 3003234323';
   const storeMobile = settings?.mobile || '';
-  const drugLicense = settings?.drug_license_number || 'DL-PK-LHR-2026-0891';
-  const ntnNumber = moreOptions?.ntn_strn || settings?.ntn_tax_number || 'NTN-PK-9812450-7';
+  const drugLicense = settings?.drug_license_number || 'SBA/DHO/230';
+  const ntnNumber = moreOptions?.ntn_strn || settings?.ntn_tax_number || 'NTN 73943087';
   const logoDataUrl = settings?.logo_data_url || '';
 
   const fmtMoney = (val: unknown) =>
@@ -1036,8 +1036,6 @@ export const UrduSalesInvoicePrintModal: React.FC<UrduSalesInvoicePrintModalProp
                               {urduItemName}
                             </div>
                             <div className="text-[10px] font-mono text-black flex flex-wrap items-center gap-1">
-                              <span>کوڈ: {line.item_code || '-'}</span>
-                              {line.packing ? <span>| پیکنگ: {line.packing}</span> : null}
                               {bonusQty > 0 ? <span>| بونس: +{bonusQty}</span> : null}
                             </div>
                           </td>

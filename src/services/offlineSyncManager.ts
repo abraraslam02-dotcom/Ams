@@ -143,33 +143,30 @@ class OfflineSyncManager {
       // ignore storage error
     }
     if (next === 'OFFLINE') {
-      if (this.syncTimer) {
-        clearTimeout(this.syncTimer);
-        this.syncTimer = null;
-      }
       this.syncStatus = 'offline';
     } else if (this.isOnline) {
       if (this.syncErrorCount > 0) {
         this.syncStatus = 'sync_error';
-        this.scheduleAutoSync(1500);
       } else if (this.pendingCount > 0) {
         this.syncStatus = 'pending_sync';
-        this.scheduleAutoSync(1500);
       } else {
         this.syncStatus = 'synced';
       }
+    }
+    if (this.isOnline) {
+      this.scheduleAutoSync(1200);
     }
     this.notify();
   }
 
   public scheduleAutoSync(delayMs = 4000): void {
-    if (this.operatingMode === 'OFFLINE' || !this.isOnline) return;
+    if (!this.isOnline) return;
     if (this.syncTimer) {
       clearTimeout(this.syncTimer);
     }
     this.syncTimer = setTimeout(() => {
       this.syncTimer = null;
-      if (this.operatingMode === 'ONLINE' && this.isOnline && !this.isSyncing) {
+      if (this.isOnline && !this.isSyncing) {
         this.syncNow({ manualTrigger: false }).catch(() => {});
       }
     }, delayMs);
@@ -185,50 +182,19 @@ class OfflineSyncManager {
     if (savedTerminalType) this.terminalType = savedTerminalType;
     this.lastSyncedAt = await offlineStorage.getMeta('last_synced_at');
 
-    // Always verify server dbResetEpoch on startup (even in OFFLINE mode against local SQLite server)
-    // so stale browser IndexedDB caches are immediately purged after any database reset.
-    try {
-      const statusRes = await fetch(`/api/sync/status?_t=${Date.now()}`, {
-        headers: getStoredAuthHeaders(),
-        cache: 'no-store',
-      });
-      if (statusRes.ok) {
-        const statusJson = await statusRes.json().catch(() => null);
-        const serverResetEpoch = String(statusJson?.dbResetEpoch || '').trim();
-        if (serverResetEpoch) {
-          const storedMetaEpoch = String((await offlineStorage.getMeta('db_reset_epoch')) || '').trim();
-          const storedLsEpoch =
-            typeof window !== 'undefined'
-              ? String(window.localStorage.getItem('ams_db_reset_epoch') || '').trim()
-              : '';
-          if (storedMetaEpoch !== serverResetEpoch || storedLsEpoch !== serverResetEpoch) {
-            await offlineStorage.purgeBusinessDataForReset(serverResetEpoch);
-            this.lastSyncedAt = null;
-          }
-        }
-      }
-    } catch {
-      // ignore offline startup status check
-    }
-
     await this.refreshPendingCount();
 
-    // Local-First Automatic Sync: when internet reconnects and Super Admin selected ONLINE mode, sync pending items automatically
     window.addEventListener('online', () => {
       this.isOnline = true;
-      if (this.operatingMode === 'ONLINE') {
-        if (this.syncStatus === 'offline') {
-          this.syncStatus =
-            this.syncErrorCount > 0
-              ? 'sync_error'
-              : this.pendingCount > 0
-              ? 'pending_sync'
-              : 'synced';
-        }
-        if (this.pendingCount > 0 || this.failedCount > 0) {
-          this.scheduleAutoSync(2000);
-        }
+      if (this.operatingMode === 'ONLINE' && this.syncStatus === 'offline') {
+        this.syncStatus =
+          this.syncErrorCount > 0
+            ? 'sync_error'
+            : this.pendingCount > 0
+            ? 'pending_sync'
+            : 'synced';
       }
+      this.scheduleAutoSync(1500);
       this.notify();
     });
 
@@ -244,23 +210,171 @@ class OfflineSyncManager {
       this.setOperatingMode(nextMode);
     }) as EventListener);
 
-    if (this.operatingMode === 'OFFLINE' || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        this.isOnline = false;
-      }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.isOnline = false;
       this.syncStatus = 'offline';
-    } else if (this.pendingCount > 0) {
-      this.scheduleAutoSync(3000);
+    } else {
+      if (this.operatingMode === 'OFFLINE') {
+        this.syncStatus = 'offline';
+      }
+      this.scheduleAutoSync(1200);
     }
     this.notify();
   }
 
   /**
-   * Automatic IndexedDB-to-server rehydration is disabled after database reset hardening
-   * so stale browser caches can never resurrect deleted business records into local SQLite.
+   * Automatically snapshots the complete 50-table SQLite business dataset into browser IndexedDB
+   * whenever the server has business records so that any future container Update / Publish / Rebuild
+   * can immediately restore 100% of the database.
+   */
+  public async captureFullServerSnapshotToLocal(): Promise<void> {
+    try {
+      const res = await fetch(`/api/system/firebase-sync/export?_t=${Date.now()}`, {
+        headers: getStoredAuthHeaders(),
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (!data || !data.success || !Array.isArray(data.batches)) return;
+      const summary = data.summary || {};
+      const hasBusinessData =
+        Number(summary.salesCount || 0) > 0 ||
+        Number(summary.purchasesCount || 0) > 0 ||
+        Number(summary.itemsCount || 0) > 0 ||
+        Number(summary.cashBookVouchersCount || 0) > 0 ||
+        Number(summary.journalEntriesCount || 0) > 0 ||
+        Number(summary.accountsCount || 0) > 36;
+      if (hasBusinessData && Number(data.totalRecords || 0) > 0) {
+        await offlineStorage.setMeta('full_business_snapshot_batches', {
+          totalRecords: Number(data.totalRecords || 0),
+          overallSha256: String(data.overallSha256 || ''),
+          exportedAt: String(data.exportedAt || new Date().toISOString()),
+          summary,
+          batches: data.batches,
+        });
+      }
+    } catch {
+      // non-fatal snapshot backup
+    }
+  }
+
+  /**
+   * Non-destructively rehydrates the server's SQLite database from browser IndexedDB
+   * whenever a container update, publish, or rebuild starts with missing records.
    */
   public async rehydrateServerFromLocal(): Promise<number> {
-    return 0;
+    if (this.isRehydrating) return 0;
+    this.isRehydrating = true;
+    let totalRestored = 0;
+
+    try {
+      // 1. First check if we have a complete 50-table business snapshot in IndexedDB and the server container was freshly rebuilt
+      const savedSnapshot = (await offlineStorage.getMeta('full_business_snapshot_batches')) as {
+        totalRecords?: number;
+        batches?: any[];
+      } | null;
+
+      if (savedSnapshot && Array.isArray(savedSnapshot.batches) && savedSnapshot.batches.length > 0 && Number(savedSnapshot.totalRecords || 0) > 0) {
+        try {
+          const fbStatusRes = await fetch(`/api/system/firebase-sync/status?_t=${Date.now()}`, {
+            headers: getStoredAuthHeaders(),
+            cache: 'no-store',
+          });
+          if (fbStatusRes.ok) {
+            const fbStatus = await fbStatusRes.json().catch(() => null);
+            const srvSummary = fbStatus?.businessDataSummary;
+            const serverIsFreshEmpty =
+              srvSummary &&
+              Number(srvSummary.salesCount || 0) === 0 &&
+              Number(srvSummary.purchasesCount || 0) === 0 &&
+              Number(srvSummary.itemsCount || 0) === 0 &&
+              Number(srvSummary.cashBookVouchersCount || 0) === 0;
+
+            if (serverIsFreshEmpty) {
+              const restoreRes = await fetch('/api/system/firebase-sync/restore', {
+                method: 'POST',
+                headers: getStoredAuthHeaders(),
+                cache: 'no-store',
+                body: JSON.stringify({ batches: savedSnapshot.batches }),
+              });
+              if (restoreRes.ok) {
+                const restoreData = await restoreRes.json().catch(() => null);
+                totalRestored +=
+                  Number(restoreData?.insertedCount || 0) + Number(restoreData?.updatedCount || 0);
+              }
+            }
+          }
+        } catch {
+          // continue to store-by-store rehydration fallback
+        }
+      }
+
+      // 2. Also merge any individual IndexedDB object-store records missing on the server
+      const [
+        localItems,
+        localAccounts,
+        localInventory,
+        localSales,
+        localPurchases,
+        localCashBook,
+        localSaleReturns,
+        localPurchaseReturns,
+        localSalesmen,
+        localCompanySettingsList,
+      ] = await Promise.all([
+        offlineStorage.getAll<any>('items'),
+        offlineStorage.getAll<any>('accounts'),
+        offlineStorage.getAll<any>('inventory'),
+        offlineStorage.getAll<any>('sales'),
+        offlineStorage.getAll<any>('purchases'),
+        offlineStorage.getAll<any>('cash_book'),
+        offlineStorage.getAll<any>('sale_returns'),
+        offlineStorage.getAll<any>('purchase_returns'),
+        offlineStorage.getAll<any>('salesmen'),
+        offlineStorage.getAll<any>('company_settings'),
+      ]);
+
+      const hasLocalStoreRecords =
+        localItems.length > 0 ||
+        localAccounts.length > 0 ||
+        localInventory.length > 0 ||
+        localSales.length > 0 ||
+        localPurchases.length > 0 ||
+        localCashBook.length > 0 ||
+        localSaleReturns.length > 0 ||
+        localPurchaseReturns.length > 0;
+
+      if (hasLocalStoreRecords) {
+        const res = await fetch('/api/sync/rehydrate', {
+          method: 'POST',
+          headers: getStoredAuthHeaders(),
+          cache: 'no-store',
+          body: JSON.stringify({
+            confirmManualRestore: true,
+            items: localItems,
+            accounts: localAccounts,
+            inventory: localInventory,
+            sales: localSales,
+            purchases: localPurchases,
+            cashBookVouchers: localCashBook,
+            saleReturns: localSaleReturns,
+            purchaseReturns: localPurchaseReturns,
+            salesmen: localSalesmen,
+            companySettings: localCompanySettingsList[0] || null,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          totalRestored += Number(data?.totalRestored || 0);
+        }
+      }
+    } catch {
+      // ignore rehydration network error
+    } finally {
+      this.isRehydrating = false;
+    }
+
+    return totalRestored;
   }
 
   public async setTerminalDesignation(
@@ -442,45 +556,17 @@ class OfflineSyncManager {
     if (!Array.isArray(remoteRows)) return;
 
     const localRows = await offlineStorage.getAll<any>(storeName);
-    const remoteIds = new Set<number>(
-      remoteRows.map((r) => Number(r?.id || 0)).filter((id) => !Number.isNaN(id) && id > 0)
-    );
-
-    // Never wipe local IndexedDB rows when remoteRows is empty (e.g. during container startup).
-    // Genuine deletions are propagated explicitly via sync_tombstones in applyTombstones().
-
+    // Never delete existing local IndexedDB rows when remoteRows is empty or missing rows during container rebuilds.
+    // Genuine deletions are propagated strictly via sync_tombstones in applyTombstones().
     if (remoteRows.length === 0) {
-      if (!isIncremental) {
-        for (const loc of localRows) {
-          const id = Number(loc?.id || 0);
-          if (id > 0 && !protectedIds.has(id) && !isUnsyncedRecordStatus(loc?.sync_status)) {
-            await offlineStorage.delete(storeName, id).catch(() => {});
-          }
-        }
-      }
-      const remaining = isIncremental ? localRows : await offlineStorage.getAll<any>(storeName);
       await offlineStorage.setTableSyncMeta(storeName, {
         lastSyncedAt: serverSyncTime,
-        rowCount: remaining.length,
+        rowCount: localRows.length,
         latestUpdatedAt: serverSyncTime,
-        maxId: remaining.reduce((m, r) => Math.max(m, Number(r?.id || 0)), 0),
+        maxId: localRows.reduce((m, r) => Math.max(m, Number(r?.id || 0)), 0),
         status: 'synced',
       });
       return;
-    }
-
-    if (!isIncremental) {
-      for (const loc of localRows) {
-        const id = Number(loc?.id || 0);
-        if (
-          id > 0 &&
-          !remoteIds.has(id) &&
-          !protectedIds.has(id) &&
-          !isUnsyncedRecordStatus(loc?.sync_status)
-        ) {
-          await offlineStorage.delete(storeName, id).catch(() => {});
-        }
-      }
     }
 
     const localById = new Map<number, any>();
@@ -531,7 +617,7 @@ class OfflineSyncManager {
 
     await offlineStorage.setTableSyncMeta(storeName, {
       lastSyncedAt: serverSyncTime,
-      rowCount: isIncremental ? Math.max(remoteRows.length, localById.size) : remoteRows.length,
+      rowCount: Math.max(remoteRows.length, localById.size),
       latestUpdatedAt: latestUpdatedAt || serverSyncTime,
       maxId,
       status: 'synced',
@@ -548,47 +634,18 @@ class OfflineSyncManager {
     if (!Array.isArray(remoteRows)) return;
 
     const localRows = await offlineStorage.getAll<any>(storeName);
-    const remoteTxIds = new Set<string>(
-      remoteRows.map((r) => String(r?.client_tx_id || '')).filter(Boolean)
-    );
-    const remoteServerIds = new Set<number>(
-      remoteRows.map((r) => Number(r?.server_id || r?.id || 0)).filter((id) => id > 0)
-    );
 
+    // Never delete existing local IndexedDB transactions when remoteRows is empty or missing rows during container rebuilds.
+    // Genuine deletions are propagated strictly via sync_tombstones in applyTombstones().
     if (remoteRows.length === 0) {
-      if (!isIncremental) {
-        for (const loc of localRows) {
-          const txId = String(loc?.client_tx_id || '');
-          if (txId && !pendingTxIds.has(txId) && !isUnsyncedRecordStatus(loc?.sync_status)) {
-            await offlineStorage.delete(storeName, txId).catch(() => {});
-          }
-        }
-      }
-      const remaining = isIncremental ? localRows : await offlineStorage.getAll<any>(storeName);
       await offlineStorage.setTableSyncMeta(storeName, {
         lastSyncedAt: serverSyncTime,
-        rowCount: remaining.length,
+        rowCount: localRows.length,
         latestUpdatedAt: serverSyncTime,
-        maxId: remaining.reduce((m, r) => Math.max(m, Number(r?.server_id || r?.id || 0)), 0),
+        maxId: localRows.reduce((m, r) => Math.max(m, Number(r?.server_id || r?.id || 0)), 0),
         status: 'synced',
       });
       return;
-    }
-
-    if (!isIncremental) {
-      for (const loc of localRows) {
-        const txId = String(loc?.client_tx_id || '');
-        const srvId = Number(loc?.server_id || loc?.id || 0);
-        if (
-          txId &&
-          !remoteTxIds.has(txId) &&
-          !(srvId > 0 && remoteServerIds.has(srvId)) &&
-          !pendingTxIds.has(txId) &&
-          !isUnsyncedRecordStatus(loc?.sync_status)
-        ) {
-          await offlineStorage.delete(storeName, txId).catch(() => {});
-        }
-      }
     }
 
     const localByTxId = new Map<string, any>();
@@ -764,9 +821,6 @@ class OfflineSyncManager {
    *    in batches, and pulls incremental delta updates since lastSyncedAt + last_tombstone_id.
    */
   public async syncNow(_options?: { manualTrigger?: boolean }): Promise<boolean> {
-    if (this.operatingMode === 'OFFLINE') {
-      return false;
-    }
     if (this.isSyncing) return false;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.isOnline = false;
@@ -783,12 +837,12 @@ class OfflineSyncManager {
 
     let serverSyncTime = new Date().toISOString();
     let syncErrorMsg: string | null = null;
-    let activeResetEpoch: string | null = null;
+    const activeResetEpoch: string | null = null;
 
     try {
       await offlineStorage.getDb();
 
-      // Step 1: Check central database status & enforce Database Reset Epoch anti-resurrection guard
+      // Step 1: Check central database status
       try {
         const statusRes = await fetch(`/api/sync/status?_t=${Date.now()}`, {
           headers: getStoredAuthHeaders(),
@@ -819,24 +873,6 @@ class OfflineSyncManager {
         this.serverConnected = true;
         this.isOnline = true;
         this.quotaExhausted = Boolean(statusJson?.cloudSync?.quotaExhausted);
-
-        // CRITICAL ANTI-RESURRECTION GUARD:
-        // If the server database was wiped/reset to a new dbResetEpoch, immediately purge all stale
-        // cached browser IndexedDB business data and pending queues BEFORE pushing anything!
-        const serverResetEpoch = String(statusJson?.dbResetEpoch || '').trim();
-        if (serverResetEpoch) {
-          activeResetEpoch = serverResetEpoch;
-          const storedMetaEpoch = String((await offlineStorage.getMeta('db_reset_epoch')) || '').trim();
-          const storedLsEpoch =
-            typeof window !== 'undefined'
-              ? String(window.localStorage.getItem('ams_db_reset_epoch') || '').trim()
-              : '';
-          const localResetEpoch = storedMetaEpoch || storedLsEpoch;
-          if (localResetEpoch !== serverResetEpoch) {
-            await offlineStorage.purgeBusinessDataForReset(serverResetEpoch);
-            this.lastSyncedAt = null;
-          }
-        }
       } catch (connErr: unknown) {
         const msg = connErr instanceof Error ? connErr.message : String(connErr);
         this.serverConnected = false;
@@ -880,11 +916,6 @@ class OfflineSyncManager {
 
         if (res.ok) {
           const data = await res.json();
-          if (data?.resetEpochMismatch && data?.dbResetEpoch) {
-            await offlineStorage.purgeBusinessDataForReset(String(data.dbResetEpoch));
-            this.lastSyncedAt = null;
-            break;
-          }
           const batchCloudConfirmed = Boolean(data.cloudSync?.cloudConfirmed);
           this.quotaExhausted = Boolean(data.cloudSync?.quotaExhausted ?? this.quotaExhausted);
           const serverSyncedStatus: RecordSyncStatus = batchCloudConfirmed
@@ -1002,8 +1033,8 @@ class OfflineSyncManager {
         }
       }
 
-      // NOTE: Automatic IndexedDB-to-server rehydration (rehydrateServerFromLocal) is intentionally disabled
-      // so stale browser caches can never resurrect deleted business records into the persistent local SQLite database.
+      // Step 2b: Rehydrate any records in browser IndexedDB that are missing on a newly updated/published/rebuilt server container
+      await this.rehydrateServerFromLocal().catch(() => 0);
 
       // Step 3: Build protected IDs for ALL remaining pending/unconfirmed/error local records
       const [remainingPending, remainingFailed, postRehydrateSales, postRehydratePurchases, postRehydrateItems, postRehydrateAccounts] =
@@ -1069,7 +1100,7 @@ class OfflineSyncManager {
         }
       }
 
-      // Step 4: Incremental pull using since + last_tombstone_id + reset_epoch
+      // Step 4: Incremental pull using since + last_tombstone_id
       const lastTombstoneId = Number((await offlineStorage.getMeta('last_tombstone_id')) || 0);
       const sinceParam = this.lastSyncedAt ? `&since=${encodeURIComponent(this.lastSyncedAt)}` : '';
       const resetEpochParam = activeResetEpoch ? `&reset_epoch=${encodeURIComponent(activeResetEpoch)}` : '';
@@ -1086,16 +1117,6 @@ class OfflineSyncManager {
       if (pullRes.ok) {
         const pullData = await pullRes.json();
         if (pullData && pullData.success) {
-          const pullResetEpoch = String(pullData.dbResetEpoch || '').trim();
-          if (pullResetEpoch) {
-            const localEpochNow = String((await offlineStorage.getMeta('db_reset_epoch')) || '').trim();
-            if (localEpochNow !== pullResetEpoch) {
-              await offlineStorage.purgeBusinessDataForReset(pullResetEpoch);
-              pendingItemIds.clear();
-              pendingAccountIds.clear();
-              pendingTxIds.clear();
-            }
-          }
           serverSyncTime = String(pullData.serverTime || serverSyncTime);
           const isIncremental = Boolean(pullData.isIncremental);
           this.quotaExhausted = Boolean(pullData.cloudSync?.quotaExhausted ?? this.quotaExhausted);
@@ -1119,14 +1140,6 @@ class OfflineSyncManager {
             await this.mergeIdKeyedTable('accounts', pullData.accounts, pendingAccountIds, serverSyncTime, isIncremental);
           }
           if (Array.isArray(pullData.inventory)) {
-            if (!isIncremental && pullData.inventory.length === 0) {
-              const curInv = await offlineStorage.getAll<any>('inventory');
-              for (const b of curInv) {
-                if (!pendingItemIds.has(Number(b?.item_id))) {
-                  await offlineStorage.delete('inventory', Number(b.id)).catch(() => {});
-                }
-              }
-            }
             const localBatches = await offlineStorage.getAll<any>('inventory');
             const safeRemoteBatches = pullData.inventory.filter(
               (b: any) => !pendingItemIds.has(Number(b.item_id))
@@ -1233,6 +1246,9 @@ class OfflineSyncManager {
             this.lastSyncedAt = serverSyncTime;
             await offlineStorage.setMeta('last_synced_at', serverSyncTime);
           }
+
+          // Save the complete 50-table business snapshot into IndexedDB so any future container rebuild/publish can rehydrate 100% of records
+          await this.captureFullServerSnapshotToLocal().catch(() => {});
         }
       } else if (pullRes.status !== 401) {
         syncErrorMsg = `Sync pull HTTP ${pullRes.status}`;

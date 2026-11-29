@@ -1930,33 +1930,13 @@ syncRouter.get('/audit-logs', (req: Request, res: Response) => {
 
 /**
  * POST /api/sync/rehydrate
- * Disabled for automatic background IndexedDB rehydration so deleted/wiped records can never
- * be resurrected from browser IndexedDB caches.
+ * Non-destructively restores any browser IndexedDB records missing from local SQLite
+ * after a container update, publish, or rebuild (strictly respecting sync_tombstones).
  */
 syncRouter.post('/rehydrate', authenticateToken, async (req: Request, res: Response) => {
   try {
     const db = getDatabase();
     const serverResetEpoch = getDbResetEpoch(db);
-    const clientResetEpoch = String(req.body?.dbResetEpoch || '').trim();
-
-    if (
-      req.body?.confirmManualRestore !== true ||
-      (serverResetEpoch && clientResetEpoch !== serverResetEpoch)
-    ) {
-      const cloudSync = getCloudSyncResponseMeta();
-      return res.json({
-        success: true,
-        restoredItems: 0,
-        restoredInvoices: 0,
-        restoredAccounts: 0,
-        restoredInventory: 0,
-        restoredPurchases: 0,
-        restoredVouchers: 0,
-        totalRestored: 0,
-        dbResetEpoch: serverResetEpoch,
-        cloudSync,
-      });
-    }
 
     await ensureCloudPersistenceReady();
     ensureSyncTables();
@@ -1969,13 +1949,36 @@ syncRouter.post('/rehydrate', authenticateToken, async (req: Request, res: Respo
     const rawAccounts = Array.isArray(req.body?.accounts) ? req.body.accounts : [];
     const rawInventory = Array.isArray(req.body?.inventory) ? req.body.inventory : [];
     const rawPurchases = Array.isArray(req.body?.purchases) ? req.body.purchases : [];
-    const rawVouchers = Array.isArray(req.body?.cashBookVouchers) ? req.body.cashBookVouchers : [];
+    const rawVouchers = Array.isArray(req.body?.cashBookVouchers)
+      ? req.body.cashBookVouchers
+      : Array.isArray(req.body?.cash_book)
+      ? req.body.cash_book
+      : [];
+    const rawSaleReturns = Array.isArray(req.body?.saleReturns)
+      ? req.body.saleReturns
+      : Array.isArray(req.body?.sale_returns)
+      ? req.body.sale_returns
+      : [];
+    const rawPurchaseReturns = Array.isArray(req.body?.purchaseReturns)
+      ? req.body.purchaseReturns
+      : Array.isArray(req.body?.purchase_returns)
+      ? req.body.purchase_returns
+      : [];
+    const rawSalesmen = Array.isArray(req.body?.salesmen) ? req.body.salesmen : [];
+    const rawCompanySettings =
+      req.body?.companySettings && typeof req.body.companySettings === 'object'
+        ? req.body.companySettings
+        : null;
 
     const result = hydrateSqliteFromCloudRecords(rawBodyItems, rawBodyInvoices, {
       accounts: rawAccounts,
       inventory: rawInventory,
       purchases: rawPurchases,
       cashBookVouchers: rawVouchers,
+      saleReturns: rawSaleReturns,
+      purchaseReturns: rawPurchaseReturns,
+      salesmen: rawSalesmen,
+      companySettings: rawCompanySettings,
     });
 
     const totalRestored =

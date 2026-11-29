@@ -721,6 +721,7 @@ class OfflineStorage {
       await this.setMeta('last_synced_at', null);
       await this.setMeta('last_tombstone_id', 0);
       await this.setMeta('table_sync_status', {});
+      await this.setMeta('full_business_snapshot_batches', null);
       await this.setMeta('db_reset_epoch', newResetEpoch);
     } catch {
       // ignore meta reset errors

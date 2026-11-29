@@ -316,20 +316,7 @@ export async function authFetch(url: string, init?: RequestInit): Promise<Respon
     throw err;
   }
 
-  try {
-    const serverResetEpoch = String(res.headers.get('x-ams-reset-epoch') || '').trim();
-    if (serverResetEpoch && typeof window !== 'undefined') {
-      const localLsEpoch = String(window.localStorage.getItem('ams_db_reset_epoch') || '').trim();
-      const localIdbEpoch = String((await offlineStorage.getMeta('db_reset_epoch')) || '').trim();
-      if (localLsEpoch !== serverResetEpoch || localIdbEpoch !== serverResetEpoch) {
-        window.localStorage.setItem('ams_db_reset_epoch', serverResetEpoch);
-        await offlineStorage.purgeBusinessDataForReset(serverResetEpoch);
-        await offlineSyncManager.refreshPendingCount().catch(() => 0);
-      }
-    }
-  } catch {
-    // ignore reset epoch check warning
-  }
+  // Never automatically purge browser IndexedDB on response headers during container updates/rebuilds.
 
   const isOfflineModeCached = (() => {
     try {

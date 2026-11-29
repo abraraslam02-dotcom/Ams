@@ -20,6 +20,9 @@ import { recalculateAccountBalance } from '../routes/accounts.ts';
  * Excludes all technical, session, log, cache, and system settings tables.
  */
 export const BUSINESS_SYNC_TABLES: readonly string[] = [
+  // 0. Store & Tax Settings
+  'company_settings',
+  'advance_tax_settings',
   // 1. Accounts, Parties, Customers, Suppliers & Cities
   'cities',
   'accounts',
@@ -736,6 +739,14 @@ export function restoreBusinessTransactionsFromFirebase(params: {
   });
 
   const db = getDatabase();
+  const summaryBefore = getLocalBusinessDataSummary();
+  const isFreshContainerWithZeroTransactions =
+    summaryBefore.salesCount === 0 &&
+    summaryBefore.purchasesCount === 0 &&
+    summaryBefore.itemsCount === 0 &&
+    summaryBefore.cashBookVouchersCount === 0 &&
+    summaryBefore.journalEntriesCount === 0;
+
   let insertedCount = 0;
   let updatedCount = 0;
   let skippedDuplicateOrNewerLocalCount = 0;
@@ -746,6 +757,21 @@ export function restoreBusinessTransactionsFromFirebase(params: {
   db.exec('PRAGMA foreign_keys = OFF;');
   try {
     const runAtomicMerge = db.transaction(() => {
+      // If restoring into a newly built container with 0 transactions, clear default template rows
+      // in accounts / company_settings / advance_tax_settings when the snapshot provides them so
+      // every account and setting keeps its exact original primary key ID and balances.
+      if (isFreshContainerWithZeroTransactions) {
+        if ((rowsByTable.get('accounts')?.length || 0) > 0 && tableExists(db, 'accounts')) {
+          db.prepare('DELETE FROM accounts').run();
+        }
+        if ((rowsByTable.get('company_settings')?.length || 0) > 0 && tableExists(db, 'company_settings')) {
+          db.prepare('DELETE FROM company_settings').run();
+        }
+        if ((rowsByTable.get('advance_tax_settings')?.length || 0) > 0 && tableExists(db, 'advance_tax_settings')) {
+          db.prepare('DELETE FROM advance_tax_settings').run();
+        }
+      }
+
       // First apply incoming sync_tombstones so deletions are registered
       const incomingTombstones = rowsByTable.get('sync_tombstones') || [];
       if (incomingTombstones.length > 0 && tableExists(db, 'sync_tombstones')) {
@@ -858,7 +884,13 @@ export function restoreBusinessTransactionsFromFirebase(params: {
               ? parseTimestampMs(row.created_at)
               : 0;
 
-            if (cloudTimeMs > 0 && localTimeMs > 0 && cloudTimeMs > localTimeMs) {
+            const shouldUpdateExisting =
+              isFreshContainerWithZeroTransactions ||
+              tableName === 'company_settings' ||
+              tableName === 'advance_tax_settings' ||
+              (cloudTimeMs > 0 && localTimeMs > 0 && cloudTimeMs > localTimeMs);
+
+            if (shouldUpdateExisting) {
               const mutableCols = presentCols.filter((c) => c !== 'id');
               if (mutableCols.length > 0 && hasIdCol && existingLocal.id !== undefined) {
                 const setClause = mutableCols.map((c) => `"${c}" = ?`).join(', ');
@@ -910,11 +942,15 @@ export function restoreBusinessTransactionsFromFirebase(params: {
         }
       }
 
-      // Recalculate all account current_balance values from opening balances + posted journal lines
-      if (tableExists(db, 'accounts')) {
-        const allAccountIds = db.prepare('SELECT id FROM accounts').all() as Array<{ id: number }>;
-        for (const acc of allAccountIds) {
-          recalculateAccountBalance(acc.id);
+      // Recalculate account current_balance values for accounts that have journal_entry_lines
+      if (tableExists(db, 'accounts') && tableExists(db, 'journal_entry_lines')) {
+        const accountsWithJournalLines = db
+          .prepare('SELECT DISTINCT account_id as id FROM journal_entry_lines WHERE account_id IS NOT NULL')
+          .all() as Array<{ id: number }>;
+        for (const acc of accountsWithJournalLines) {
+          if (Number(acc.id) > 0) {
+            recalculateAccountBalance(Number(acc.id));
+          }
         }
       }
     });
