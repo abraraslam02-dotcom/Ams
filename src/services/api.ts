@@ -9518,6 +9518,759 @@ export const api = {
     }
     return data;
   },
+
+  /**
+   * Advanced Crosstab & Visual Analytics — Filter Metadata (with Offline Local DB Fallback)
+   */
+  async getCrosstabAnalyticsMeta(): Promise<any> {
+    try {
+      const { res, data } = await authFetchRetryHtml('/api/crosstab-analytics/meta');
+      if (res.ok && data.success) {
+        offlineStorage.cacheApiData('crosstab_analytics_meta', data).catch(() => {});
+        return data;
+      }
+    } catch {
+      // Offline fallback below
+    }
+    const cached = await offlineStorage.getCachedApiData<any>('crosstab_analytics_meta');
+    if (cached && cached.success) {
+      return { ...cached, offline: true };
+    }
+    const [items, accounts, sales, purchases] = await Promise.all([
+      offlineStorage.getAll<any>('items').catch(() => []),
+      offlineStorage.getAll<any>('accounts').catch(() => []),
+      offlineStorage.getAll<any>('sales').catch(() => []),
+      offlineStorage.getAll<any>('purchases').catch(() => []),
+    ]);
+    const townSet = new Set<string>();
+    const categorySet = new Set<string>();
+    const companySet = new Set<string>();
+    const salesmanSet = new Set<string>();
+    for (const acc of accounts) {
+      const t = String(acc?.town_name || acc?.city || '').trim();
+      if (t) townSet.add(t);
+    }
+    for (const s of sales) {
+      const t = String(s?.town_name || '').trim();
+      if (t) townSet.add(t);
+      const sm = String(s?.salesman_name || s?.created_by || '').trim();
+      if (sm) salesmanSet.add(sm);
+    }
+    for (const it of items) {
+      const cat = String(it?.category || '').trim();
+      if (cat) categorySet.add(cat);
+      const comp = String(it?.company_name || '').trim();
+      if (comp) companySet.add(comp);
+    }
+    const dates: string[] = [];
+    for (const s of sales) {
+      const d = String(s?.invoice_date || '').slice(0, 10);
+      if (d) dates.push(d);
+    }
+    for (const p of purchases) {
+      const d = String(p?.bill_date || p?.invoice_date || '').slice(0, 10);
+      if (d) dates.push(d);
+    }
+    dates.sort();
+    const todayIso = getPakistanDateISO();
+    return {
+      success: true,
+      offline: true,
+      towns: Array.from(townSet).sort(),
+      customers: accounts.map((a: any) => ({
+        id: Number(a.id || 0),
+        account_code: String(a.account_code || ''),
+        account_name: String(a.account_name || ''),
+        account_group: String(a.account_group || ''),
+        town_name: String(a.town_name || a.city || 'Unspecified Town'),
+      })),
+      items: items.map((i: any) => ({
+        id: Number(i.id || 0),
+        item_code: String(i.item_code || ''),
+        item_name: String(i.item_name || ''),
+        item_name_urdu: String(i.item_name_urdu || ''),
+        category: String(i.category || 'Uncategorized'),
+        company_name: String(i.company_name || 'Unspecified Company'),
+        packing_description: String(i.packing_description || ''),
+      })),
+      categories: Array.from(categorySet).sort(),
+      companies: Array.from(companySet).sort(),
+      salesmen: Array.from(salesmanSet).sort(),
+      invoiceTypes: ['Cash', 'Credit', 'Bank Transfer', 'Mixed'],
+      transactionTypes: ['ALL', 'SALE', 'SALE_RETURN', 'PURCHASE', 'PURCHASE_RETURN'],
+      dateBounds: {
+        min_date: dates[0] || todayIso,
+        max_date: dates[dates.length - 1] || todayIso,
+      },
+    };
+  },
+
+  /**
+   * Helper: Build unified offline analytics lines from local IndexedDB stores
+   */
+  async _buildOfflineCrosstabLines(params?: {
+    fromDate?: string;
+    toDate?: string;
+    town?: string;
+    customer?: string;
+    itemCode?: string;
+    itemName?: string;
+    category?: string;
+    company?: string;
+    salesman?: string;
+    transactionType?: string;
+    invoiceType?: string;
+  }): Promise<any[]> {
+    const [items, accounts, sales, saleReturns, purchases, purchaseReturns] = await Promise.all([
+      offlineStorage.getAll<any>('items').catch(() => []),
+      offlineStorage.getAll<any>('accounts').catch(() => []),
+      offlineStorage.getAll<any>('sales').catch(() => []),
+      offlineStorage.getAll<any>('sale_returns').catch(() => []),
+      offlineStorage.getAll<any>('purchases').catch(() => []),
+      offlineStorage.getAll<any>('purchase_returns').catch(() => []),
+    ]);
+
+    const itemById = new Map<number, any>();
+    for (const it of items) {
+      if (it?.id) itemById.set(Number(it.id), it);
+    }
+    const accById = new Map<number, any>();
+    for (const ac of accounts) {
+      if (ac?.id) accById.set(Number(ac.id), ac);
+    }
+
+    const unified: any[] = [];
+    const activeStatuses = new Set(['completed', 'posted']);
+
+    // 1. Sales
+    for (const s of sales) {
+      const st = String(s?.status || 'completed').trim().toLowerCase();
+      if (!activeStatuses.has(st)) continue;
+      const lines = Array.isArray(s?.items) ? s.items : Array.isArray(s?.lines) ? s.lines : [];
+      const acc = accById.get(Number(s?.customer_account_id || 0));
+      const txDate = String(s?.invoice_date || '').slice(0, 10);
+      const town =
+        String(s?.town_name || '').trim() ||
+        String(acc?.town_name || acc?.city || '').trim() ||
+        'Unspecified Town';
+      const customer =
+        String(s?.customer_name || '').trim() ||
+        String(acc?.account_name || '').trim() ||
+        'Walk-in Customer';
+      const salesman =
+        String(s?.salesman_name || s?.created_by || '').trim() || 'Counter / Direct';
+      const invType = String(s?.payment_mode || 'Cash').trim() || 'Cash';
+
+      for (const l of lines) {
+        const it = itemById.get(Number(l?.item_id || 0));
+        const qty = Number(l?.total_units ?? l?.quantity ?? 0);
+        const rate = Number(l?.unit_price ?? l?.rate ?? 0);
+        const gross = Number(l?.line_subtotal ?? qty * rate);
+        const disc = Number(l?.discount_amount ?? 0);
+        const net = Number(l?.line_total ?? gross - disc);
+        const unitCost =
+          Number(l?.cost_price_per_unit || 0) > 0
+            ? Number(l.cost_price_per_unit)
+            : Number(it?.purchase_price || 0) / Math.max(Number(it?.units_per_pack || 1), 1);
+        const costTotal = qty * unitCost;
+        unified.push({
+          tx_type: 'SALE',
+          invoice_id: Number(s?.id || s?.server_id || 0),
+          invoice_number: String(s?.invoice_number || ''),
+          tx_date: txDate,
+          month_key: txDate ? txDate.slice(0, 7) : 'Unknown',
+          invoice_type: invType,
+          customer_id: Number(s?.customer_account_id || 0),
+          customer_name: customer,
+          town_name: town,
+          salesman_name: salesman,
+          item_id: Number(l?.item_id || 0),
+          item_code: String(it?.item_code || l?.item_code || 'N/A'),
+          item_name: String(l?.item_name || it?.item_name || 'Unknown Item'),
+          item_category: String(it?.category || 'Uncategorized'),
+          company_name: String(it?.company_name || 'Unspecified Company'),
+          rate,
+          sales_qty: qty,
+          gross_sales_amount: gross,
+          discount_amount: disc,
+          net_sales_amount: net,
+          purchase_qty: 0,
+          purchase_amount: 0,
+          sales_return_qty: 0,
+          sales_return_amount: 0,
+          purchase_return_qty: 0,
+          purchase_return_amount: 0,
+          net_sales_qty: qty,
+          gross_profit: net - costTotal,
+          has_reliable_cost: unitCost > 0 ? 1 : 0,
+        });
+      }
+    }
+
+    // 2. Sales Returns
+    for (const sr of saleReturns) {
+      const st = String(sr?.status || 'completed').trim().toLowerCase();
+      if (!activeStatuses.has(st)) continue;
+      const lines = Array.isArray(sr?.items) ? sr.items : Array.isArray(sr?.lines) ? sr.lines : [];
+      const acc = accById.get(Number(sr?.customer_account_id || 0));
+      const txDate = String(sr?.return_date || '').slice(0, 10);
+      const town = String(acc?.town_name || acc?.city || '').trim() || 'Unspecified Town';
+      const customer =
+        String(sr?.customer_name || '').trim() ||
+        String(acc?.account_name || '').trim() ||
+        'Walk-in Customer';
+      const salesman = String(sr?.created_by || '').trim() || 'Counter / Direct';
+
+      for (const l of lines) {
+        const it = itemById.get(Number(l?.item_id || 0));
+        const qty = Number(l?.return_units ?? l?.return_qty ?? l?.quantity ?? 0);
+        const rate = Number(l?.unit_price ?? l?.rate ?? 0);
+        const amt = Number(l?.line_total ?? qty * rate);
+        const unitCost =
+          Number(it?.purchase_price || 0) / Math.max(Number(it?.units_per_pack || 1), 1);
+        unified.push({
+          tx_type: 'SALE_RETURN',
+          invoice_id: Number(sr?.id || 0),
+          invoice_number: String(sr?.return_number || ''),
+          tx_date: txDate,
+          month_key: txDate ? txDate.slice(0, 7) : 'Unknown',
+          invoice_type: 'Sales Return',
+          customer_id: Number(sr?.customer_account_id || 0),
+          customer_name: customer,
+          town_name: town,
+          salesman_name: salesman,
+          item_id: Number(l?.item_id || 0),
+          item_code: String(it?.item_code || l?.item_code || 'N/A'),
+          item_name: String(l?.item_name || it?.item_name || 'Unknown Item'),
+          item_category: String(it?.category || 'Uncategorized'),
+          company_name: String(it?.company_name || 'Unspecified Company'),
+          rate,
+          sales_qty: 0,
+          gross_sales_amount: 0,
+          discount_amount: 0,
+          net_sales_amount: -amt,
+          purchase_qty: 0,
+          purchase_amount: 0,
+          sales_return_qty: qty,
+          sales_return_amount: amt,
+          purchase_return_qty: 0,
+          purchase_return_amount: 0,
+          net_sales_qty: -qty,
+          gross_profit: -(amt - qty * unitCost),
+          has_reliable_cost: unitCost > 0 ? 1 : 0,
+        });
+      }
+    }
+
+    // 3. Purchases
+    for (const p of purchases) {
+      const st = String(p?.status || 'completed').trim().toLowerCase();
+      if (!activeStatuses.has(st)) continue;
+      const lines = Array.isArray(p?.items) ? p.items : Array.isArray(p?.lines) ? p.lines : [];
+      const acc = accById.get(Number(p?.supplier_account_id || 0));
+      const txDate = String(p?.bill_date || p?.invoice_date || '').slice(0, 10);
+      const town = String(acc?.town_name || acc?.city || '').trim() || 'Unspecified Town';
+      const supplier =
+        String(p?.supplier_name || '').trim() ||
+        String(acc?.account_name || '').trim() ||
+        'General Supplier';
+      const salesman = String(p?.created_by || '').trim() || 'Procurement';
+      const invType = String(p?.payment_mode || 'Credit').trim() || 'Credit';
+
+      for (const l of lines) {
+        const it = itemById.get(Number(l?.item_id || 0));
+        const qty = Number(l?.total_units ?? l?.quantity ?? 0);
+        const rate = Number(l?.cost_per_unit ?? l?.purchase_price ?? l?.rate ?? 0);
+        const amt = Number(l?.line_total ?? qty * rate);
+        unified.push({
+          tx_type: 'PURCHASE',
+          invoice_id: Number(p?.id || p?.server_id || 0),
+          invoice_number: String(p?.bill_number || p?.invoice_number || ''),
+          tx_date: txDate,
+          month_key: txDate ? txDate.slice(0, 7) : 'Unknown',
+          invoice_type: invType,
+          customer_id: Number(p?.supplier_account_id || 0),
+          customer_name: supplier,
+          town_name: town,
+          salesman_name: salesman,
+          item_id: Number(l?.item_id || 0),
+          item_code: String(it?.item_code || l?.item_code || 'N/A'),
+          item_name: String(l?.item_name || it?.item_name || 'Unknown Item'),
+          item_category: String(it?.category || 'Uncategorized'),
+          company_name: String(it?.company_name || 'Unspecified Company'),
+          rate,
+          sales_qty: 0,
+          gross_sales_amount: 0,
+          discount_amount: 0,
+          net_sales_amount: 0,
+          purchase_qty: qty,
+          purchase_amount: amt,
+          sales_return_qty: 0,
+          sales_return_amount: 0,
+          purchase_return_qty: 0,
+          purchase_return_amount: 0,
+          net_sales_qty: 0,
+          gross_profit: 0,
+          has_reliable_cost: 1,
+        });
+      }
+    }
+
+    // 4. Purchase Returns
+    for (const pr of purchaseReturns) {
+      const st = String(pr?.status || 'completed').trim().toLowerCase();
+      if (!activeStatuses.has(st)) continue;
+      const lines = Array.isArray(pr?.items) ? pr.items : Array.isArray(pr?.lines) ? pr.lines : [];
+      const acc = accById.get(Number(pr?.supplier_account_id || 0));
+      const txDate = String(pr?.return_date || '').slice(0, 10);
+      const town = String(acc?.town_name || acc?.city || '').trim() || 'Unspecified Town';
+      const supplier =
+        String(pr?.supplier_name || '').trim() ||
+        String(acc?.account_name || '').trim() ||
+        'General Supplier';
+      const salesman = String(pr?.created_by || '').trim() || 'Procurement';
+
+      for (const l of lines) {
+        const it = itemById.get(Number(l?.item_id || 0));
+        const qty = Number(l?.return_units ?? l?.return_qty ?? l?.quantity ?? 0);
+        const rate = Number(l?.unit_cost ?? l?.rate ?? 0);
+        const amt = Number(l?.line_total ?? qty * rate);
+        unified.push({
+          tx_type: 'PURCHASE_RETURN',
+          invoice_id: Number(pr?.id || 0),
+          invoice_number: String(pr?.return_number || ''),
+          tx_date: txDate,
+          month_key: txDate ? txDate.slice(0, 7) : 'Unknown',
+          invoice_type: 'Purchase Return',
+          customer_id: Number(pr?.supplier_account_id || 0),
+          customer_name: supplier,
+          town_name: town,
+          salesman_name: salesman,
+          item_id: Number(l?.item_id || 0),
+          item_code: String(it?.item_code || l?.item_code || 'N/A'),
+          item_name: String(l?.item_name || it?.item_name || 'Unknown Item'),
+          item_category: String(it?.category || 'Uncategorized'),
+          company_name: String(it?.company_name || 'Unspecified Company'),
+          rate,
+          sales_qty: 0,
+          gross_sales_amount: 0,
+          discount_amount: 0,
+          net_sales_amount: 0,
+          purchase_qty: 0,
+          purchase_amount: 0,
+          sales_return_qty: 0,
+          sales_return_amount: 0,
+          purchase_return_qty: qty,
+          purchase_return_amount: amt,
+          net_sales_qty: 0,
+          gross_profit: 0,
+          has_reliable_cost: 1,
+        });
+      }
+    }
+
+    // Apply filters
+    const parseList = (v?: string) =>
+      String(v || '')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s && s !== 'all');
+
+    const towns = parseList(params?.town);
+    const customers = parseList(params?.customer);
+    const categories = parseList(params?.category);
+    const companies = parseList(params?.company);
+    const salesmen = parseList(params?.salesman);
+    const txTypes = parseList(params?.transactionType);
+    const invTypes = parseList(params?.invoiceType);
+    const itemCodeQ = String(params?.itemCode || '').trim().toLowerCase();
+    const itemNameQ = String(params?.itemName || '').trim().toLowerCase();
+
+    return unified.filter((u) => {
+      if (params?.fromDate && u.tx_date < params.fromDate) return false;
+      if (params?.toDate && u.tx_date > params.toDate) return false;
+      if (towns.length > 0 && !towns.includes(String(u.town_name || '').toLowerCase())) return false;
+      if (
+        customers.length > 0 &&
+        !customers.includes(String(u.customer_name || '').toLowerCase()) &&
+        !customers.includes(String(u.customer_id || '').toLowerCase())
+      ) {
+        return false;
+      }
+      if (itemCodeQ && itemCodeQ !== 'all') {
+        const codes = parseList(params?.itemCode);
+        const codeLow = String(u.item_code || '').toLowerCase();
+        if (codes.length > 1) {
+          if (!codes.includes(codeLow)) return false;
+        } else if (!codeLow.includes(itemCodeQ)) {
+          return false;
+        }
+      }
+      if (itemNameQ && itemNameQ !== 'all') {
+        const names = parseList(params?.itemName);
+        const nameLow = String(u.item_name || '').toLowerCase();
+        if (names.length > 1) {
+          if (!names.includes(nameLow)) return false;
+        } else if (!nameLow.includes(itemNameQ)) {
+          return false;
+        }
+      }
+      if (categories.length > 0 && !categories.includes(String(u.item_category || '').toLowerCase()))
+        return false;
+      if (companies.length > 0 && !companies.includes(String(u.company_name || '').toLowerCase()))
+        return false;
+      if (salesmen.length > 0 && !salesmen.includes(String(u.salesman_name || '').toLowerCase()))
+        return false;
+      if (txTypes.length > 0 && !txTypes.includes(String(u.tx_type || '').toLowerCase()))
+        return false;
+      if (invTypes.length > 0 && !invTypes.includes(String(u.invoice_type || '').toLowerCase()))
+        return false;
+      return true;
+    });
+  },
+
+  /**
+   * Advanced Crosstab & Visual Analytics — Aggregated Matrix & Chart Query (with Offline Fallback)
+   */
+  async queryCrosstabAnalytics(params: {
+    fromDate?: string;
+    toDate?: string;
+    town?: string;
+    customer?: string;
+    itemCode?: string;
+    itemName?: string;
+    category?: string;
+    company?: string;
+    salesman?: string;
+    transactionType?: string;
+    invoiceType?: string;
+    dimensions?: string;
+    comparePreviousPeriod?: boolean;
+  }): Promise<any> {
+    const query = new URLSearchParams();
+    if (params.fromDate) query.append('fromDate', params.fromDate);
+    if (params.toDate) query.append('toDate', params.toDate);
+    if (params.town) query.append('town', params.town);
+    if (params.customer) query.append('customer', params.customer);
+    if (params.itemCode) query.append('itemCode', params.itemCode);
+    if (params.itemName) query.append('itemName', params.itemName);
+    if (params.category) query.append('category', params.category);
+    if (params.company) query.append('company', params.company);
+    if (params.salesman) query.append('salesman', params.salesman);
+    if (params.transactionType) query.append('transactionType', params.transactionType);
+    if (params.invoiceType) query.append('invoiceType', params.invoiceType);
+    if (params.dimensions) query.append('dimensions', params.dimensions);
+    if (params.comparePreviousPeriod) query.append('comparePreviousPeriod', 'true');
+
+    const cacheKey = `crosstab_q_${query.toString()}`;
+    try {
+      const { res, data } = await authFetchRetryHtml(`/api/crosstab-analytics/query?${query.toString()}`);
+      if (res.ok && data.success) {
+        offlineStorage.cacheApiData(cacheKey, data).catch(() => {});
+        return data;
+      }
+    } catch {
+      // Offline fallback below
+    }
+
+    const cached = await offlineStorage.getCachedApiData<any>(cacheKey);
+    if (cached && cached.success) {
+      return { ...cached, offline: true };
+    }
+
+    // Compute directly from IndexedDB offline records
+    const filteredLines = await this._buildOfflineCrosstabLines(params);
+    const groupMap = new Map<string, any>();
+    const summary = {
+      tx_count: 0,
+      line_count: filteredLines.length,
+      sales_qty: 0,
+      gross_sales_amount: 0,
+      discount_amount: 0,
+      net_sales_amount: 0,
+      purchase_qty: 0,
+      purchase_amount: 0,
+      sales_return_qty: 0,
+      sales_return_amount: 0,
+      purchase_return_qty: 0,
+      purchase_return_amount: 0,
+      net_sales_qty: 0,
+      gross_profit: 0,
+      reliable_cost_lines: 0,
+      total_sales_lines: 0,
+    };
+    const seenInvoices = new Set<string>();
+
+    for (const u of filteredLines) {
+      const invKey = `${u.tx_type}:${u.invoice_id}`;
+      seenInvoices.add(invKey);
+      const cellKey = [
+        u.item_code,
+        u.item_name,
+        u.town_name,
+        u.month_key,
+        u.customer_name,
+        u.company_name,
+        u.salesman_name,
+        u.item_category,
+      ].join('||');
+      let cell = groupMap.get(cellKey);
+      if (!cell) {
+        cell = {
+          dim_item: `${u.item_code} - ${u.item_name}`,
+          item_id: u.item_id,
+          item_code: u.item_code,
+          item_name: u.item_name,
+          dim_town: u.town_name,
+          dim_month: u.month_key,
+          dim_customer: u.customer_name,
+          dim_company: u.company_name,
+          dim_salesman: u.salesman_name,
+          dim_category: u.item_category,
+          tx_count: 0,
+          line_count: 0,
+          sales_qty: 0,
+          gross_sales_amount: 0,
+          discount_amount: 0,
+          net_sales_amount: 0,
+          purchase_qty: 0,
+          purchase_amount: 0,
+          sales_return_qty: 0,
+          sales_return_amount: 0,
+          purchase_return_qty: 0,
+          purchase_return_amount: 0,
+          net_sales_qty: 0,
+          gross_profit: 0,
+          reliable_cost_lines: 0,
+          total_sales_lines: 0,
+        };
+        groupMap.set(cellKey, cell);
+      }
+      cell.tx_count += 1;
+      cell.line_count += 1;
+      cell.sales_qty = round2Local(cell.sales_qty + u.sales_qty);
+      cell.gross_sales_amount = round2Local(cell.gross_sales_amount + u.gross_sales_amount);
+      cell.discount_amount = round2Local(cell.discount_amount + u.discount_amount);
+      cell.net_sales_amount = round2Local(cell.net_sales_amount + u.net_sales_amount);
+      cell.purchase_qty = round2Local(cell.purchase_qty + u.purchase_qty);
+      cell.purchase_amount = round2Local(cell.purchase_amount + u.purchase_amount);
+      cell.sales_return_qty = round2Local(cell.sales_return_qty + u.sales_return_qty);
+      cell.sales_return_amount = round2Local(cell.sales_return_amount + u.sales_return_amount);
+      cell.purchase_return_qty = round2Local(cell.purchase_return_qty + u.purchase_return_qty);
+      cell.purchase_return_amount = round2Local(cell.purchase_return_amount + u.purchase_return_amount);
+      cell.net_sales_qty = round2Local(cell.net_sales_qty + u.net_sales_qty);
+      cell.gross_profit = round2Local(cell.gross_profit + u.gross_profit);
+      if (u.tx_type === 'SALE' || u.tx_type === 'SALE_RETURN') {
+        cell.total_sales_lines += 1;
+        summary.total_sales_lines += 1;
+        if (u.has_reliable_cost) {
+          cell.reliable_cost_lines += 1;
+          summary.reliable_cost_lines += 1;
+        }
+      }
+
+      summary.sales_qty = round2Local(summary.sales_qty + u.sales_qty);
+      summary.gross_sales_amount = round2Local(summary.gross_sales_amount + u.gross_sales_amount);
+      summary.discount_amount = round2Local(summary.discount_amount + u.discount_amount);
+      summary.net_sales_amount = round2Local(summary.net_sales_amount + u.net_sales_amount);
+      summary.purchase_qty = round2Local(summary.purchase_qty + u.purchase_qty);
+      summary.purchase_amount = round2Local(summary.purchase_amount + u.purchase_amount);
+      summary.sales_return_qty = round2Local(summary.sales_return_qty + u.sales_return_qty);
+      summary.sales_return_amount = round2Local(summary.sales_return_amount + u.sales_return_amount);
+      summary.purchase_return_qty = round2Local(summary.purchase_return_qty + u.purchase_return_qty);
+      summary.purchase_return_amount = round2Local(summary.purchase_return_amount + u.purchase_return_amount);
+      summary.net_sales_qty = round2Local(summary.net_sales_qty + u.net_sales_qty);
+      summary.gross_profit = round2Local(summary.gross_profit + u.gross_profit);
+    }
+    summary.tx_count = seenInvoices.size;
+
+    return {
+      success: true,
+      offline: true,
+      dimensions: ['item', 'town', 'month', 'customer', 'company', 'salesman', 'category'],
+      cells: Array.from(groupMap.values()),
+      summary,
+      previousPeriod: null,
+    };
+  },
+
+  /**
+   * Advanced Crosstab & Visual Analytics — Cell / Chart Drill-Down Transactions (with Offline Fallback)
+   */
+  async getCrosstabDrilldown(params: {
+    fromDate?: string;
+    toDate?: string;
+    town?: string;
+    customer?: string;
+    itemCode?: string;
+    itemName?: string;
+    category?: string;
+    company?: string;
+    salesman?: string;
+    transactionType?: string;
+    invoiceType?: string;
+    drill_item?: string;
+    drill_item_code?: string;
+    drill_town?: string;
+    drill_month?: string;
+    drill_customer?: string;
+    drill_company?: string;
+    drill_salesman?: string;
+    drill_category?: string;
+    drill_tx_type?: string;
+  }): Promise<any> {
+    const query = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        query.append(k, String(v));
+      }
+    });
+
+    try {
+      const { res, data } = await authFetchRetryHtml(`/api/crosstab-analytics/drilldown?${query.toString()}`);
+      if (res.ok && data.success) {
+        return data;
+      }
+    } catch {
+      // Offline fallback below
+    }
+
+    let lines = await this._buildOfflineCrosstabLines(params);
+    if (params.drill_town) {
+      lines = lines.filter((u) => u.town_name === params.drill_town);
+    }
+    if (params.drill_month) {
+      lines = lines.filter((u) => u.month_key === params.drill_month);
+    }
+    if (params.drill_customer) {
+      lines = lines.filter((u) => u.customer_name === params.drill_customer);
+    }
+    if (params.drill_company) {
+      lines = lines.filter((u) => u.company_name === params.drill_company);
+    }
+    if (params.drill_salesman) {
+      lines = lines.filter((u) => u.salesman_name === params.drill_salesman);
+    }
+    if (params.drill_category) {
+      lines = lines.filter((u) => u.item_category === params.drill_category);
+    }
+    if (params.drill_tx_type) {
+      lines = lines.filter((u) => u.tx_type === params.drill_tx_type);
+    }
+    if (params.drill_item_code) {
+      lines = lines.filter((u) => u.item_code === params.drill_item_code);
+    } else if (params.drill_item) {
+      lines = lines.filter(
+        (u) => `${u.item_code} - ${u.item_name}` === params.drill_item || u.item_name === params.drill_item
+      );
+    }
+
+    const transactions = lines.map((r) => {
+      let qty = 0;
+      let grossAmt = 0;
+      let discAmt = 0;
+      let netAmt = 0;
+      if (r.tx_type === 'SALE') {
+        qty = Number(r.sales_qty || 0);
+        grossAmt = Number(r.gross_sales_amount || 0);
+        discAmt = Number(r.discount_amount || 0);
+        netAmt = Number(r.net_sales_amount || 0);
+      } else if (r.tx_type === 'SALE_RETURN') {
+        qty = Number(r.sales_return_qty || 0);
+        grossAmt = Number(r.sales_return_amount || 0);
+        discAmt = 0;
+        netAmt = Number(r.sales_return_amount || 0);
+      } else if (r.tx_type === 'PURCHASE') {
+        qty = Number(r.purchase_qty || 0);
+        grossAmt = Number(r.purchase_amount || 0);
+        discAmt = 0;
+        netAmt = Number(r.purchase_amount || 0);
+      } else if (r.tx_type === 'PURCHASE_RETURN') {
+        qty = Number(r.purchase_return_qty || 0);
+        grossAmt = Number(r.purchase_return_amount || 0);
+        discAmt = 0;
+        netAmt = Number(r.purchase_return_amount || 0);
+      }
+      return {
+        tx_type: r.tx_type,
+        invoice_id: Number(r.invoice_id || 0),
+        invoice_date: r.tx_date,
+        invoice_number: r.invoice_number,
+        invoice_type: r.invoice_type,
+        customer_name: r.customer_name,
+        town_name: r.town_name,
+        salesman_name: r.salesman_name,
+        item_id: Number(r.item_id || 0),
+        item_code: r.item_code,
+        item_name: r.item_name,
+        item_category: r.item_category,
+        company_name: r.company_name,
+        quantity: round2Local(qty),
+        rate: round2Local(Number(r.rate || 0)),
+        gross_amount: round2Local(grossAmt),
+        discount_amount: round2Local(discAmt),
+        net_amount: round2Local(netAmt),
+        sales_qty: round2Local(Number(r.sales_qty || 0)),
+        gross_sales_amount: round2Local(Number(r.gross_sales_amount || 0)),
+        net_sales_amount: round2Local(Number(r.net_sales_amount || 0)),
+        purchase_qty: round2Local(Number(r.purchase_qty || 0)),
+        purchase_amount: round2Local(Number(r.purchase_amount || 0)),
+        sales_return_qty: round2Local(Number(r.sales_return_qty || 0)),
+        sales_return_amount: round2Local(Number(r.sales_return_amount || 0)),
+        purchase_return_qty: round2Local(Number(r.purchase_return_qty || 0)),
+        purchase_return_amount: round2Local(Number(r.purchase_return_amount || 0)),
+        net_sales_qty: round2Local(Number(r.net_sales_qty || 0)),
+        gross_profit: round2Local(Number(r.gross_profit || 0)),
+      };
+    });
+
+    const totals = transactions.reduce(
+      (acc, t) => {
+        acc.count += 1;
+        acc.quantity = round2Local(acc.quantity + t.quantity);
+        acc.gross_amount = round2Local(acc.gross_amount + t.gross_amount);
+        acc.discount_amount = round2Local(acc.discount_amount + t.discount_amount);
+        acc.net_amount = round2Local(acc.net_amount + t.net_amount);
+        acc.sales_qty = round2Local(acc.sales_qty + t.sales_qty);
+        acc.gross_sales_amount = round2Local(acc.gross_sales_amount + t.gross_sales_amount);
+        acc.net_sales_amount = round2Local(acc.net_sales_amount + t.net_sales_amount);
+        acc.purchase_qty = round2Local(acc.purchase_qty + t.purchase_qty);
+        acc.purchase_amount = round2Local(acc.purchase_amount + t.purchase_amount);
+        acc.sales_return_qty = round2Local(acc.sales_return_qty + t.sales_return_qty);
+        acc.sales_return_amount = round2Local(acc.sales_return_amount + t.sales_return_amount);
+        acc.purchase_return_qty = round2Local(acc.purchase_return_qty + t.purchase_return_qty);
+        acc.purchase_return_amount = round2Local(acc.purchase_return_amount + t.purchase_return_amount);
+        acc.net_sales_qty = round2Local(acc.net_sales_qty + t.net_sales_qty);
+        acc.gross_profit = round2Local(acc.gross_profit + t.gross_profit);
+        return acc;
+      },
+      {
+        count: 0,
+        quantity: 0,
+        gross_amount: 0,
+        discount_amount: 0,
+        net_amount: 0,
+        sales_qty: 0,
+        gross_sales_amount: 0,
+        net_sales_amount: 0,
+        purchase_qty: 0,
+        purchase_amount: 0,
+        sales_return_qty: 0,
+        sales_return_amount: 0,
+        purchase_return_qty: 0,
+        purchase_return_amount: 0,
+        net_sales_qty: 0,
+        gross_profit: 0,
+      }
+    );
+
+    return {
+      success: true,
+      offline: true,
+      transactions,
+      totals,
+    };
+  },
 };
 
 

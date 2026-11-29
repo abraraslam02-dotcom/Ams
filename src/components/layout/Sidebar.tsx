@@ -139,6 +139,7 @@ export type NavTabId =
   | 'inv-verification'
   | 'inv-variant-reports'
   // G. REPORTS & ANALYTICS
+  | 'crosstab-analytics'
   | 'top-performance-reports'
   | 'report-item-reports'
   | 'detailed-stock-report'
@@ -424,6 +425,7 @@ const LEAF_ICON: Partial<Record<NavTabId, IconName>> = {
   'expired-items': 'ban',
   'physical-verification': 'checkClipboard',
   'inv-variant-reports': 'layers',
+  'crosstab-analytics': 'chart',
   'top-performance-reports': 'trendUp',
   'report-item-reports': 'box',
   'detailed-stock-report': 'clipboard',
@@ -643,6 +645,7 @@ const MENU: MenuNode[] = [
     canSee: (p) => p.reports?.sales !== false || p.reports?.financial !== false || p.sales?.view !== false,
     icon: 'chart',
     children: [
+      { id: 'crosstab-analytics', label: 'Crosstab & Analytics', badge: 'PIVOT' },
       { id: 'top-performance-reports', label: 'Top Performance & Overall Reports', badge: 'TOP' },
       { id: 'report-item-reports', label: 'Detailed Item Stock Report' },
       { id: 'sales-item-wise', label: 'Item Sales Reports' },

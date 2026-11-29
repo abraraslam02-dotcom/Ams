@@ -41,6 +41,7 @@ import { SalesmanMobileBookingApp } from './components/mobile/SalesmanMobileBook
 import { TradeDealsAndPartyDiscountsWorkspace } from './components/offers/TradeDealsAndPartyDiscountsWorkspace';
 import { MasterResetAndLocalBackupPanel } from './components/admin/MasterResetAndLocalBackupPanel';
 import { TopPerformanceReportsView } from './components/reports/TopPerformanceReportsView';
+import { CrosstabAnalyticsWorkspace } from './components/reports/CrosstabAnalyticsWorkspace';
 import {
   ClosingManagementWorkspace,
   ClosingTabId,
@@ -215,7 +216,12 @@ function AppContent() {
       if (tab.includes('expense')) {
         return hasPermission('expenses');
       }
-      if (tab.includes('report') || tab.startsWith('report-') || tab.startsWith('sales-')) {
+      if (
+        tab === 'crosstab-analytics' ||
+        tab.includes('report') ||
+        tab.startsWith('report-') ||
+        tab.startsWith('sales-')
+      ) {
         return hasPermission('reports') || hasPermission('sales');
       }
       if (tab === 'backup-restore') {
@@ -693,6 +699,11 @@ function AppContent() {
         return { title: 'Item Full Quarterly Report — Multi-Month Sales & Profit Performance', crumbs: ['Reports & Analytics', 'Item Full Quarterly Report'] };
       case 'report-account-profit':
         return { title: 'Account Profit Reports — Customer & Party Profitability Analysis', crumbs: ['Reports & Analytics', 'Account Profit Reports'] };
+      case 'crosstab-analytics':
+        return {
+          title: 'Crosstab & Visual Analytics — Dynamic Pivot Matrix, BI Charts & Transaction Drill-Down',
+          crumbs: ['Reports & Analytics', 'Crosstab & Analytics'],
+        };
       case 'top-performance-reports':
         return {
           title: 'Top Performance & Overall Sales / Purchase Reports — Increment / Decrement Analysis',
@@ -1238,6 +1249,15 @@ function AppContent() {
               )}
 
               {/* C. SALES REPORTS & G. REPORTS & ANALYTICS */}
+              {activeTab === 'crosstab-analytics' && (
+                <CrosstabAnalyticsWorkspace
+                  onOpenSalesInvoice={(inv) => {
+                    const id = Number(inv?.id || inv || 0);
+                    if (id > 0) handleResumeFromRegister(id);
+                  }}
+                  onOpenPurchaseInvoice={handleOpenPurchaseFromLookup}
+                />
+              )}
               {activeTab === 'top-performance-reports' && (
                 <TopPerformanceReportsView initialAnalysisMode="overall" />
               )}
