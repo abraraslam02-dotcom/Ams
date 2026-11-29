@@ -38,7 +38,13 @@ import {
   CashBookBreakdownResponse,
   CashBookAccountsResponse,
 } from '../../types/cashBook';
-import { formatPKR, formatPKTDate, formatAppDate, getPakistanDateISO } from '../../utils/formatters';
+import {
+  formatPKR,
+  formatPKTDate,
+  formatAppDate,
+  getPakistanDateISO,
+  formatAmountInWordsPKR,
+} from '../../utils/formatters';
 import { executePrintElement } from '../../utils/printEngine';
 import { normalizeWhatsAppNumber } from '../../utils/whatsapp';
 import {
@@ -155,7 +161,10 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
   const [deleteModalVoucher, setDeleteModalVoucher] = useState<CashBookVoucher | null>(null);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
   const [printVoucher, setPrintVoucher] = useState<any | null>(null);
-  const [_printFormat, setPrintFormat] = useState<'legal' | 'a4' | '80mm' | '58mm'>('legal');
+  const [printDocType, setPrintDocType] = useState<'receipt' | 'payment'>('receipt');
+  const [printFormat, setPrintFormat] = useState<'a5' | '80mm'>('a5');
+  const [isPrintPreviewOpen, setIsPrintPreviewOpen] = useState<boolean>(false);
+  const [lastSavedVoucher, setLastSavedVoucher] = useState<any | null>(null);
   const [whatsAppModalVoucher, setWhatsAppModalVoucher] = useState<any | null>(null);
   const [whatsAppPhone, setWhatsAppPhone] = useState<string>('');
   const [selectedAuditLogSnapshot, setSelectedAuditLogSnapshot] = useState<CashBookAuditLog | null>(null);
@@ -518,10 +527,16 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
       };
 
       if (editingVoucherId) {
-        await api.updateCashBookVoucher(editingVoucherId, payload);
+        const res = await api.updateCashBookVoucher(editingVoucherId, payload);
+        if (res?.voucher) {
+          setLastSavedVoucher(res.voucher);
+        }
         setSuccessMsg(`Voucher #${voucherNumber} updated and double-entry ledger reconciled successfully.`);
       } else {
         const res = await api.createCashBookVoucher(payload);
+        if (res?.voucher) {
+          setLastSavedVoucher(res.voucher);
+        }
         const postedNo = res.voucher?.voucher_number || voucherNumber;
         setSuccessMsg(`Voucher #${postedNo} saved successfully. Transaction recorded in Cash Book register.`);
       }
@@ -594,21 +609,159 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
     }
   };
 
-  // Print Voucher
-  const handleOpenPrint = (v: any, format: 'legal' | 'a4' | '80mm' | '58mm' = 'legal') => {
+  // Open Print Preview for any saved or active voucher (never creates duplicate transactions)
+  const handleOpenPrintPreview = async (
+    v: any,
+    explicitDocType?: 'receipt' | 'payment',
+    explicitFormat?: 'a5' | '80mm'
+  ) => {
+    if (!v) return;
+    const recAmt = Number(v.receipt_amount ?? (explicitDocType === 'receipt' ? v.amount || v.net_amount : 0) ?? 0);
+    const payAmt = Number(v.payment_amount ?? (explicitDocType === 'payment' ? v.amount || v.net_amount : 0) ?? 0);
+    const resolvedDocType: 'receipt' | 'payment' =
+      explicitDocType ||
+      (recAmt > 0 || v.transaction_type === 'Receipt' ? 'receipt' : 'payment');
+
+    setPrintDocType(resolvedDocType);
+    if (explicitFormat) {
+      setPrintFormat(explicitFormat);
+    }
     setPrintVoucher(v);
-    setPrintFormat(format);
+    setIsPrintPreviewOpen(true);
+
+    // If this is a saved voucher id and does not yet carry head_previous_balance, enrich read-only from API
+    if (v.id && !v.is_live_form_preview && v.head_previous_balance === undefined) {
+      try {
+        const fullRes = await api.getCashBookVoucher(Number(v.id));
+        if (fullRes?.voucher) {
+          setPrintVoucher(fullRes.voucher);
+        }
+      } catch {
+        // Fallback balance math handles offline mode seamlessly
+      }
+    }
+  };
+
+  // Trigger Print Receipt or Print Payment from the main entry bar without creating duplicates
+  const handlePrintFromEntryBar = (docType: 'receipt' | 'payment') => {
+    setErrorMsg(null);
+    const hasFormEntry = headAccountId > 0 && (activeReceiptNum > 0 || activePaymentNum > 0);
+
+    // 1. If user is editing an existing voucher or has filled in the current entry form, preview that transaction
+    if (hasFormEntry) {
+      const existingSaved = editingVoucherId
+        ? vouchers.find((v) => v.id === editingVoucherId)
+        : null;
+      const formAmount =
+        docType === 'receipt'
+          ? activeReceiptNum > 0
+            ? activeReceiptNum
+            : activePaymentNum
+          : activePaymentNum > 0
+          ? activePaymentNum
+          : activeReceiptNum;
+
+      const cbGroup = selectedCashBankAccount?.account_group || 'Cash in Hand';
+      const cbName = selectedCashBankAccount?.account_name || 'Cash in Hand';
+      const isBank = cbGroup === 'Bank' || cbName.toLowerCase().includes('bank');
+      const paymentModeLabel = isBank
+        ? referenceNumber.trim()
+          ? `Bank (${cbName} • Ref: ${referenceNumber.trim()})`
+          : `Bank (${cbName})`
+        : `Cash (${cbName})`;
+
+      // Compute preview balance for the selected head account
+      const deltaSigned = docType === 'receipt' ? -formAmount : formAmount;
+      const nextSigned = headPrevSigned + deltaSigned;
+      const nextBal = Math.abs(nextSigned);
+      const nextType: 'Debit' | 'Credit' = nextSigned >= 0 ? 'Debit' : 'Credit';
+
+      const previewObj = {
+        id: editingVoucherId || 0,
+        is_live_form_preview: !editingVoucherId,
+        voucher_number: existingSaved?.voucher_number || voucherNumber,
+        voucher_date: voucherDate,
+        transaction_type: docType === 'receipt' ? 'Receipt' : 'Payment',
+        category,
+        head_account_id: headAccountId,
+        head_account_code: selectedHeadAccount?.account_code || existingSaved?.head_account_code || '—',
+        head_account_name: selectedHeadAccount?.account_name || existingSaved?.head_account_name || headAccountSearch || '—',
+        cash_bank_account_id: cashBankAccountId,
+        cash_bank_account_code: selectedCashBankAccount?.account_code || '—',
+        cash_bank_account_name: cbName,
+        cb_group: cbGroup,
+        payment_mode_label: paymentModeLabel,
+        receipt_amount: docType === 'receipt' ? formAmount : 0,
+        payment_amount: docType === 'payment' ? formAmount : 0,
+        net_amount: formAmount,
+        narration: narration.trim(),
+        reference_number: referenceNumber.trim(),
+        head_previous_balance: existingSaved?.head_previous_balance ?? headPrevBal,
+        head_previous_balance_type: existingSaved?.head_previous_balance_type ?? headPrevType,
+        head_current_balance: existingSaved?.head_current_balance ?? nextBal,
+        head_current_balance_type: existingSaved?.head_current_balance_type ?? nextType,
+      };
+      handleOpenPrintPreview(previewObj, docType);
+      return;
+    }
+
+    // 2. Otherwise, automatically use the latest saved Receipt or Payment voucher (reprint without duplicate)
+    if (
+      lastSavedVoucher &&
+      ((docType === 'receipt' && Number(lastSavedVoucher.receipt_amount || 0) > 0) ||
+        (docType === 'payment' && Number(lastSavedVoucher.payment_amount || 0) > 0))
+    ) {
+      handleOpenPrintPreview(lastSavedVoucher, docType);
+      return;
+    }
+
+    const matchingSaved = vouchers.find((v) =>
+      docType === 'receipt'
+        ? Number(v.receipt_amount || 0) > 0 || v.transaction_type === 'Receipt'
+        : Number(v.payment_amount || 0) > 0 || v.transaction_type === 'Payment' || v.transaction_type === 'Expense'
+    );
+
+    if (matchingSaved) {
+      handleOpenPrintPreview(matchingSaved, docType);
+      return;
+    }
+
+    if (vouchers.length > 0) {
+      handleOpenPrintPreview(vouchers[0], docType);
+      return;
+    }
+
+    setErrorMsg(
+      docType === 'receipt'
+        ? 'Select an Account and enter a Receipt Amount (or select a saved Receipt Voucher from the register) to print a Receipt Voucher.'
+        : 'Select an Account and enter a Payment Amount (or select a saved Payment Voucher from the register) to print a Payment Voucher.'
+    );
+  };
+
+  // Execute Print from Preview Modal
+  const handleExecutePrintNow = (overrideFormat?: 'a5' | '80mm') => {
+    if (!printVoucher) return;
+    const activeFmt = overrideFormat || printFormat;
+    if (overrideFormat && overrideFormat !== printFormat) {
+      setPrintFormat(overrideFormat);
+    }
+    const docPrefix = printDocType === 'receipt' ? 'Receipt_Voucher' : 'Payment_Voucher';
     setTimeout(() => {
       executePrintElement(printableElementRef.current, {
-        title: `Cash_Voucher_${v.voucher_number}`,
-        paperSize: format === 'a4' ? 'legal' : format,
+        title: `${docPrefix}_${printVoucher.voucher_number || voucherNumber}`,
+        paperSize: activeFmt,
+        profileId: activeFmt === '80mm' ? 'thermal-80mm' : 'a5-voucher',
+        margin: activeFmt === '80mm' ? 'none' : 'compact',
         copies: 1,
+        showPageNumbers: false,
       });
-    }, 100);
+    }, 60);
   };
 
   // WhatsApp Share Modal (also mounts printable voucher layout for real PDF generation)
   const handleOpenWhatsApp = (v: any) => {
+    const isRec = Number(v?.receipt_amount || 0) > 0 || v?.transaction_type === 'Receipt';
+    setPrintDocType(isRec ? 'receipt' : 'payment');
     setPrintVoucher(v);
     setWhatsAppModalVoucher(v);
     const head = (accountsData?.allAccounts || []).find((a) => a.id === v.head_account_id);
@@ -1188,7 +1341,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
         </div>
 
         {/* Form Action Buttons */}
-        <div className="flex items-center justify-between gap-2 pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="text-[11px] text-slate-500 font-medium">
             {editingVoucherId ? (
               <span className="text-amber-700 font-bold flex items-center gap-1">
@@ -1200,7 +1353,28 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Separate Print Receipt & Print Payment Buttons */}
+            <button
+              type="button"
+              onClick={() => handlePrintFromEntryBar('receipt')}
+              className="px-3.5 py-2 rounded-xl border border-slate-900 bg-white hover:bg-slate-900 hover:text-white text-slate-900 font-bold flex items-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
+              title="Open Receipt Voucher Print Preview (80mm Thermal / A5 Paper) — does not create duplicate transactions"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Print Receipt
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handlePrintFromEntryBar('payment')}
+              className="px-3.5 py-2 rounded-xl border border-slate-900 bg-white hover:bg-slate-900 hover:text-white text-slate-900 font-bold flex items-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
+              title="Open Payment Voucher Print Preview (80mm Thermal / A5 Paper) — does not create duplicate transactions"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Print Payment
+            </button>
+
             <button
               type="button"
               onClick={handleResetForm}
@@ -1492,15 +1666,28 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                                     Edit
                                   </button>
 
-                                  {/* Print Legal */}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenPrint(v, 'legal')}
-                                    className="px-1.5 py-1 rounded bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 font-bold text-[10px] cursor-pointer"
-                                    title="Print Legal Voucher"
-                                  >
-                                    <Printer className="w-3 h-3" />
-                                  </button>
+                                  {/* Separate Print Receipt & Print Payment Buttons */}
+                                  {Number(v.receipt_amount || 0) > 0 || v.transaction_type === 'Receipt' ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenPrintPreview(v, 'receipt')}
+                                      className="px-2 py-1 rounded bg-white hover:bg-slate-900 hover:text-white text-slate-900 border border-slate-900 font-bold text-[10px] flex items-center gap-1 cursor-pointer transition-colors"
+                                      title="Print Receipt Voucher (80mm Thermal / A5 Paper)"
+                                    >
+                                      <Printer className="w-3 h-3" />
+                                      Print Receipt
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenPrintPreview(v, 'payment')}
+                                      className="px-2 py-1 rounded bg-white hover:bg-slate-900 hover:text-white text-slate-900 border border-slate-900 font-bold text-[10px] flex items-center gap-1 cursor-pointer transition-colors"
+                                      title="Print Payment Voucher (80mm Thermal / A5 Paper)"
+                                    >
+                                      <Printer className="w-3 h-3" />
+                                      Print Payment
+                                    </button>
+                                  )}
 
                                   {/* WhatsApp Share */}
                                   <button
@@ -1647,12 +1834,13 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                     <th className="px-3 py-2">Payment Account</th>
                     <th className="px-3 py-2 text-right">Amount (PKR)</th>
                     <th className="px-3 py-2">Narration</th>
+                    <th className="px-3 py-2 text-right">Print</th>
                   </tr>
                 </thead>
                 <tbody>
                   {(breakdownData?.whoPaidUs || []).length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="p-6 text-center text-slate-400">
+                      <td colSpan={8} className="p-6 text-center text-slate-400">
                         No customer receipts in this date range.
                       </td>
                     </tr>
@@ -1671,6 +1859,33 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                           {formatPKR(r.amount)}
                         </td>
                         <td className="px-3 py-2 text-slate-600">{r.narration}</td>
+                        <td className="px-3 py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleOpenPrintPreview(
+                                {
+                                  id: r.id,
+                                  voucher_number: r.voucher_number,
+                                  voucher_date: r.voucher_date,
+                                  transaction_type: 'Receipt',
+                                  head_account_name: r.payer_name,
+                                  head_account_code: r.payer_code,
+                                  cash_bank_account_name: r.payment_account,
+                                  receipt_amount: r.amount,
+                                  net_amount: r.amount,
+                                  narration: r.narration,
+                                  reference_number: r.reference_number,
+                                },
+                                'receipt'
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-white hover:bg-slate-900 hover:text-white text-slate-900 border border-slate-900 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <Printer className="w-3 h-3" />
+                            Print Receipt
+                          </button>
+                        </td>
                       </tr>
                     ))
                   )}
@@ -1695,12 +1910,13 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                     <th className="px-3 py-2">Paid From</th>
                     <th className="px-3 py-2 text-right">Amount (PKR)</th>
                     <th className="px-3 py-2">Narration</th>
+                    <th className="px-3 py-2 text-right">Print</th>
                   </tr>
                 </thead>
                 <tbody>
                   {(breakdownData?.whomDidWePay || []).length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="p-6 text-center text-slate-400">
+                      <td colSpan={8} className="p-6 text-center text-slate-400">
                         No payments recorded in this date range.
                       </td>
                     </tr>
@@ -1723,6 +1939,33 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                           {formatPKR(r.amount)}
                         </td>
                         <td className="px-3 py-2 text-slate-600">{r.narration}</td>
+                        <td className="px-3 py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleOpenPrintPreview(
+                                {
+                                  id: r.id,
+                                  voucher_number: r.voucher_number,
+                                  voucher_date: r.voucher_date,
+                                  transaction_type: 'Payment',
+                                  head_account_name: r.payee_name,
+                                  head_account_code: r.payee_code,
+                                  cash_bank_account_name: r.payment_account,
+                                  payment_amount: r.amount,
+                                  net_amount: r.amount,
+                                  narration: r.narration,
+                                  reference_number: r.reference_number,
+                                },
+                                'payment'
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-white hover:bg-slate-900 hover:text-white text-slate-900 border border-slate-900 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <Printer className="w-3 h-3" />
+                            Print Payment
+                          </button>
+                        </td>
                       </tr>
                     ))
                   )}
@@ -2116,7 +2359,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => handleLoadVoucherToEdit(viewVoucher.voucher)}
@@ -2127,11 +2370,19 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleOpenPrint(viewVoucher.voucher, 'legal')}
+                  onClick={() => handleOpenPrintPreview(viewVoucher.voucher, 'receipt')}
                   className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold flex items-center gap-1 cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  Print Legal
+                  Print Receipt
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenPrintPreview(viewVoucher.voucher, 'payment')}
+                  className="px-3 py-1.5 rounded-lg border border-slate-900 bg-white hover:bg-slate-100 text-slate-900 font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Print Payment
                 </button>
                 <button
                   type="button"
@@ -2326,67 +2577,555 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
         </div>
       )}
 
-      {/* Hidden element for print rendering */}
-      {printVoucher && (
-        <div style={{ display: 'none' }}>
-          <div ref={printableElementRef} className="p-6 font-sans text-slate-900">
-            {/* Header */}
-            <div className="text-center border-b pb-3 mb-4">
-              <h2 className="text-xl font-black uppercase tracking-wider">ABRAR MEDICAL STORE</h2>
-              <p className="text-xs text-slate-500">Professional Pharmacy, Wholesale & Retail Medicine Center</p>
-              <h3 className="text-sm font-bold mt-2 uppercase underline">
-                CASH BOOK VOUCHER — #{printVoucher.voucher_number}
-              </h3>
-            </div>
+      {/* ================= RECEIPT & PAYMENT VOUCHER PRINT PREVIEW MODAL + PRINTABLE DOCUMENT ================= */}
+      {printVoucher && (() => {
+        const isReceiptDoc = printDocType === 'receipt';
+        const vNo = String(printVoucher.voucher_number || voucherNumber || '001');
+        const vDateFormatted = formatAppDate(printVoucher.voucher_date || voucherDate);
+        const partyName =
+          printVoucher.head_account_name ||
+          printVoucher.head_name ||
+          printVoucher.payer_name ||
+          printVoucher.payee_name ||
+          selectedHeadAccount?.account_name ||
+          '—';
+        const matchedAccount = (accountsData?.allAccounts || []).find(
+          (a) =>
+            (printVoucher.head_account_id && Number(a.id) === Number(printVoucher.head_account_id)) ||
+            (printVoucher.head_account_code &&
+              String(a.account_code).toLowerCase() === String(printVoucher.head_account_code).toLowerCase()) ||
+            String(a.account_name).toLowerCase() === String(partyName).toLowerCase()
+        );
+        const accountNo =
+          printVoucher.head_account_code ||
+          printVoucher.head_code ||
+          printVoucher.payer_code ||
+          printVoucher.payee_code ||
+          matchedAccount?.account_code ||
+          '—';
 
-            {/* Voucher Details Table */}
-            <div className="grid grid-cols-2 gap-4 text-xs mb-4">
-              <div>
-                <strong>Date:</strong> {formatPKTDate(printVoucher.voucher_date)}
-              </div>
-              <div className="text-right">
-                <strong>Type:</strong> {printVoucher.transaction_type} ({printVoucher.category?.replace(/_/g, ' ')})
-              </div>
-              <div>
-                <strong>Account:</strong> {printVoucher.head_account_name} ({printVoucher.head_account_code})
-              </div>
-              <div className="text-right">
-                <strong>Cash/Bank Account:</strong> {printVoucher.cash_bank_account_name}
-              </div>
-            </div>
+        const rawReceiptAmt = Number(printVoucher.receipt_amount || 0);
+        const rawPaymentAmt = Number(printVoucher.payment_amount || 0);
+        const rawNetAmt = Number(printVoucher.net_amount || printVoucher.amount || 0);
+        const activeAmount = isReceiptDoc
+          ? rawReceiptAmt > 0
+            ? rawReceiptAmt
+            : rawNetAmt
+          : rawPaymentAmt > 0
+          ? rawPaymentAmt
+          : rawNetAmt;
 
-            <div className="border border-slate-400 p-3 mb-4 rounded text-xs space-y-2">
-              <div className="flex justify-between items-center text-sm font-bold">
-                <span>Amount:</span>
-                <span className="font-mono text-base">{formatPKR(printVoucher.net_amount)}</span>
-              </div>
-              {printVoucher.narration && (
-                <div>
-                  <strong>Narration:</strong> {printVoucher.narration}
+        const amountWords = formatAmountInWordsPKR(activeAmount);
+
+        const cbName =
+          printVoucher.cash_bank_account_name ||
+          printVoucher.cb_name ||
+          printVoucher.payment_account ||
+          selectedCashBankAccount?.account_name ||
+          'Cash in Hand';
+        const cbGroup =
+          printVoucher.cb_group ||
+          (cbName.toLowerCase().includes('bank') ? 'Bank' : 'Cash in Hand');
+        const isBankMode = cbGroup === 'Bank' || cbName.toLowerCase().includes('bank');
+        const paymentModeDisplay =
+          printVoucher.payment_mode_label ||
+          (isBankMode
+            ? printVoucher.reference_number
+              ? `Bank (${cbName} • Ref: ${printVoucher.reference_number})`
+              : `Bank (${cbName})`
+            : `Cash (${cbName})`);
+
+        // Resolve Previous Balance & Current Balance accurately
+        let prevBal = 0;
+        let prevBalType: 'Debit' | 'Credit' = 'Debit';
+        let currBal = 0;
+        let currBalType: 'Debit' | 'Credit' = 'Debit';
+
+        if (
+          printVoucher.head_previous_balance !== undefined &&
+          printVoucher.head_current_balance !== undefined
+        ) {
+          prevBal = Number(printVoucher.head_previous_balance || 0);
+          prevBalType = printVoucher.head_previous_balance_type === 'Credit' ? 'Credit' : 'Debit';
+          currBal = Number(printVoucher.head_current_balance || 0);
+          currBalType = printVoucher.head_current_balance_type === 'Credit' ? 'Credit' : 'Debit';
+        } else {
+          const accBal = Number(matchedAccount?.current_balance || 0);
+          const accType: 'Debit' | 'Credit' =
+            matchedAccount?.current_balance_type === 'Credit' ? 'Credit' : 'Debit';
+          const accSigned = accType === 'Credit' ? -accBal : accBal;
+          const deltaSigned = isReceiptDoc ? -activeAmount : activeAmount;
+
+          if (printVoucher.is_live_form_preview) {
+            const pSigned = accSigned;
+            const cSigned = pSigned + deltaSigned;
+            prevBal = Math.abs(pSigned);
+            prevBalType = pSigned > 0 ? 'Debit' : pSigned < 0 ? 'Credit' : accType;
+            currBal = Math.abs(cSigned);
+            currBalType = cSigned > 0 ? 'Debit' : cSigned < 0 ? 'Credit' : prevBalType;
+          } else {
+            const cSigned = accSigned;
+            const pSigned = cSigned - deltaSigned;
+            prevBal = Math.abs(pSigned);
+            prevBalType = pSigned > 0 ? 'Debit' : pSigned < 0 ? 'Credit' : accType;
+            currBal = Math.abs(cSigned);
+            currBalType = cSigned > 0 ? 'Debit' : cSigned < 0 ? 'Credit' : prevBalType;
+          }
+        }
+
+        const remarksText =
+          [
+            printVoucher.narration ? String(printVoucher.narration).trim() : '',
+            printVoucher.reference_number ? `Ref / Cheque #: ${String(printVoucher.reference_number).trim()}` : '',
+          ]
+            .filter(Boolean)
+            .join(' | ') || '—';
+
+        const voucherElement = (
+          <div
+            ref={printableElementRef}
+            className={
+              printFormat === '80mm'
+                ? 'thermal-receipt thermal-80mm bg-white text-black font-sans p-2.5 w-[76mm] max-w-[76mm] mx-auto border border-black'
+                : 'bg-white text-black font-sans p-5 w-[136mm] max-w-[136mm] mx-auto border-2 border-black'
+            }
+            style={{ color: '#000000', backgroundColor: '#ffffff' }}
+          >
+            {printFormat === '80mm' ? (
+              /* ================= 80MM THERMAL PRINTER VOUCHER LAYOUT ================= */
+              <div className="space-y-2 text-[11px] leading-snug text-black">
+                {/* Store Header */}
+                <div className="text-center border-b-2 border-black pb-1.5">
+                  <div className="text-sm font-black uppercase tracking-tight">ABRAR MEDICAL STORE</div>
+                  <div className="text-[10px] font-semibold">Wholesale & Retail Medicine Center</div>
+                  <div className="mt-1.5 inline-block border-2 border-black px-2.5 py-0.5 text-xs font-black uppercase tracking-wider">
+                    {isReceiptDoc ? 'RECEIPT VOUCHER' : 'PAYMENT VOUCHER'}
+                  </div>
                 </div>
-              )}
-              {printVoucher.reference_number && (
-                <div>
-                  <strong>Reference #:</strong> {printVoucher.reference_number}
-                </div>
-              )}
-            </div>
 
-            {/* Signatures */}
-            <div className="flex justify-between text-xs pt-12 mt-8 border-t border-slate-300">
-              <div className="text-center">
-                <div className="border-t border-slate-500 w-32 mx-auto pt-1">Prepared By</div>
+                {/* Voucher Number & Date */}
+                <div className="border-b border-dashed border-black pb-1.5 space-y-0.5 text-[11px]">
+                  <div className="flex justify-between">
+                    <span className="font-bold">
+                      {isReceiptDoc ? 'Receipt Number:' : 'Payment Voucher #:'}
+                    </span>
+                    <span className="font-mono font-black">#{vNo}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="font-bold">Date:</span>
+                    <span className="font-mono font-bold">{vDateFormatted}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="font-bold shrink-0">Payment Mode:</span>
+                    <span className="font-bold text-right">{paymentModeDisplay}</span>
+                  </div>
+                </div>
+
+                {/* Party & Account Number */}
+                <div className="border-b border-dashed border-black pb-1.5 space-y-0.5 text-[11px]">
+                  <div>
+                    <span className="font-bold block text-[10px] uppercase">
+                      {isReceiptDoc ? 'Received From (Customer / Account):' : 'Paid To (Supplier / Account):'}
+                    </span>
+                    <span className="font-black text-xs block">{partyName}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="font-bold">Account Number:</span>
+                    <span className="font-mono font-black">{accountNo}</span>
+                  </div>
+                </div>
+
+                {/* Boxed Amount & Amount in Words */}
+                <div className="border-2 border-black p-1.5 space-y-1">
+                  <div className="flex justify-between items-baseline">
+                    <span className="font-black uppercase text-[11px]">
+                      {isReceiptDoc ? 'Amount Received:' : 'Amount Paid:'}
+                    </span>
+                    <span className="font-mono font-black text-sm tabular-nums">
+                      {formatPKR(activeAmount)}
+                    </span>
+                  </div>
+                  <div className="border-t border-black pt-1 text-[10px]">
+                    <span className="font-bold">Amount in Words: </span>
+                    <span className="font-semibold italic">{amountWords}</span>
+                  </div>
+                </div>
+
+                {/* Previous Balance & Current Balance */}
+                <div className="border border-black p-1.5 space-y-0.5 text-[11px]">
+                  <div className="flex justify-between">
+                    <span className="font-bold">Previous Balance:</span>
+                    <span className="font-mono font-bold tabular-nums">
+                      {formatPKR(prevBal)} ({prevBalType === 'Credit' ? 'Cr' : 'Dr'})
+                    </span>
+                  </div>
+                  <div className="flex justify-between border-t border-dashed border-black pt-0.5">
+                    <span className="font-black">Current Balance:</span>
+                    <span className="font-mono font-black tabular-nums">
+                      {formatPKR(currBal)} ({currBalType === 'Credit' ? 'Cr' : 'Dr'})
+                    </span>
+                  </div>
+                </div>
+
+                {/* Description / Remarks */}
+                <div className="border-b border-dashed border-black pb-1.5 text-[10px]">
+                  <span className="font-bold uppercase block">Description / Remarks:</span>
+                  <span className="font-medium break-words">{remarksText}</span>
+                </div>
+
+                {/* Authorized Signature */}
+                <div className="pt-7 pb-1 flex justify-between items-end gap-2 text-[10px]">
+                  <div className="text-center flex-1">
+                    <div className="border-t border-black pt-1 font-bold">
+                      {isReceiptDoc ? 'Depositor / Payer' : 'Receiver Signature'}
+                    </div>
+                  </div>
+                  <div className="text-center flex-1">
+                    <div className="border-t border-black pt-1 font-black">
+                      Authorized Signature
+                    </div>
+                  </div>
+                </div>
               </div>
-              <div className="text-center">
-                <div className="border-t border-slate-500 w-32 mx-auto pt-1">Receiver Signature</div>
+            ) : (
+              /* ================= A5 PAPER COMPACT ACCOUNTING VOUCHER LAYOUT ================= */
+              <div className="space-y-3 text-xs leading-normal text-black">
+                {/* Top Store & Document Header */}
+                <div className="flex items-start justify-between border-b-2 border-black pb-2.5 gap-3">
+                  <div>
+                    <h2 className="text-lg font-black uppercase tracking-tight text-black">
+                      ABRAR MEDICAL STORE
+                    </h2>
+                    <p className="text-[11px] font-semibold text-black">
+                      Wholesale & Retail Medicine Center • Cashbook Accounting Voucher
+                    </p>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="border-2 border-black px-3 py-1 font-black text-xs uppercase tracking-wider inline-block">
+                      {isReceiptDoc ? 'RECEIPT VOUCHER' : 'PAYMENT VOUCHER'}
+                    </div>
+                    <div className="text-[10px] font-bold uppercase mt-0.5">
+                      {isReceiptDoc ? '(Money Received)' : '(Money Paid)'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 2-Column Metadata Table */}
+                <table className="w-full border-collapse border border-black text-[11px]">
+                  <tbody>
+                    <tr>
+                      <td className="border border-black px-2.5 py-1.5 font-bold w-[24%]">
+                        {isReceiptDoc ? 'Receipt Number' : 'Payment Voucher Number'}
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-mono font-black text-xs w-[26%]">
+                        #{vNo}
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-bold w-[20%]">
+                        Date
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-mono font-bold w-[30%]">
+                        {vDateFormatted}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="border border-black px-2.5 py-1.5 font-bold">
+                        {isReceiptDoc ? 'Received From' : 'Paid To'}
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-black text-xs" colSpan={3}>
+                        {partyName}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="border border-black px-2.5 py-1.5 font-bold">
+                        Account Number
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-mono font-black">
+                        {accountNo}
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-bold">
+                        Payment Mode
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-bold">
+                        {paymentModeDisplay}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+
+                {/* Boxed Amount & Amount in Words */}
+                <div className="border-2 border-black p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between border-b border-black pb-1.5">
+                    <span className="font-black uppercase text-xs tracking-wide">
+                      {isReceiptDoc ? 'Amount Received:' : 'Amount Paid:'}
+                    </span>
+                    <span className="font-mono font-black text-base tabular-nums border border-black px-2.5 py-0.5">
+                      {formatPKR(activeAmount)}
+                    </span>
+                  </div>
+                  <div className="text-[11px] flex items-baseline gap-1.5">
+                    <span className="font-bold shrink-0">Amount in Words:</span>
+                    <span className="font-semibold italic">{amountWords}</span>
+                  </div>
+                </div>
+
+                {/* Balance Summary & Description / Remarks Table */}
+                <table className="w-full border-collapse border border-black text-[11px]">
+                  <tbody>
+                    <tr>
+                      <td className="border border-black px-2.5 py-1.5 font-bold w-[25%]">
+                        Previous Balance
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-mono font-bold tabular-nums w-[25%]">
+                        {formatPKR(prevBal)} ({prevBalType === 'Credit' ? 'Cr' : 'Dr'})
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-black w-[25%]">
+                        Current Balance
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-mono font-black tabular-nums w-[25%]">
+                        {formatPKR(currBal)} ({currBalType === 'Credit' ? 'Cr' : 'Dr'})
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="border border-black px-2.5 py-1.5 font-bold">
+                        Description / Remarks
+                      </td>
+                      <td className="border border-black px-2.5 py-1.5 font-medium" colSpan={3}>
+                        {remarksText}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+
+                {/* Signatures Footer */}
+                <div className="grid grid-cols-3 gap-6 pt-8 mt-4 text-[11px]">
+                  <div className="text-center">
+                    <div className="border-t border-black pt-1 font-bold">
+                      Prepared By ({printVoucher.created_by || user?.username || 'Admin'})
+                    </div>
+                  </div>
+                  <div className="text-center">
+                    <div className="border-t border-black pt-1 font-bold">
+                      {isReceiptDoc ? 'Payer / Customer Signature' : 'Receiver / Payee Signature'}
+                    </div>
+                  </div>
+                  <div className="text-center">
+                    <div className="border-t-2 border-black pt-1 font-black uppercase">
+                      Authorized Signature
+                    </div>
+                  </div>
+                </div>
               </div>
-              <div className="text-center">
-                <div className="border-t border-slate-500 w-32 mx-auto pt-1">Authorized Signature</div>
+            )}
+          </div>
+        );
+
+        if (!isPrintPreviewOpen) {
+          return <div style={{ display: 'none' }}>{voucherElement}</div>;
+        }
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
+            {/* Ensure native browser Ctrl+P hides all navigation, menus, and buttons */}
+            <style>{`
+              @media print {
+                body * {
+                  visibility: hidden !important;
+                }
+                #ams-cashbook-print-preview-area,
+                #ams-cashbook-print-preview-area * {
+                  visibility: visible !important;
+                }
+                #ams-cashbook-print-preview-area {
+                  position: absolute !important;
+                  left: 0 !important;
+                  top: 0 !important;
+                  width: 100% !important;
+                  margin: 0 !important;
+                  padding: 0 !important;
+                  background: #ffffff !important;
+                  box-shadow: none !important;
+                }
+                .no-print {
+                  display: none !important;
+                }
+              }
+            `}</style>
+
+            <div className="bg-white rounded-2xl border border-slate-300 shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[94vh]">
+              {/* Top Controls Toolbar (Hidden in Print Mode) */}
+              <div className="no-print bg-slate-900 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800">
+                <div className="flex items-center gap-2">
+                  <Printer className="w-4 h-4 text-emerald-400" />
+                  <div>
+                    <h3 className="text-xs font-black uppercase tracking-wide">
+                      {isReceiptDoc
+                        ? `Receipt Voucher Print Preview — #${vNo}`
+                        : `Payment Voucher Print Preview — #${vNo}`}
+                    </h3>
+                    <p className="text-[10px] text-slate-400">
+                      Black-and-white printer friendly • Does not create duplicate transactions
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Switch between Receipt Voucher and Payment Voucher */}
+                  <div className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setPrintDocType('receipt')}
+                      className={`px-2.5 py-1 rounded-md font-bold cursor-pointer transition-colors ${
+                        isReceiptDoc ? 'bg-white text-slate-900' : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      1. Receipt Voucher
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPrintDocType('payment')}
+                      className={`px-2.5 py-1 rounded-md font-bold cursor-pointer transition-colors ${
+                        !isReceiptDoc ? 'bg-white text-slate-900' : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      2. Payment Voucher
+                    </button>
+                  </div>
+
+                  {/* Switch between A5 Paper and 80mm Thermal Printer */}
+                  <div className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setPrintFormat('a5')}
+                      className={`px-2.5 py-1 rounded-md font-bold cursor-pointer transition-colors ${
+                        printFormat === 'a5' ? 'bg-emerald-500 text-white' : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      A5 Paper
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPrintFormat('80mm')}
+                      className={`px-2.5 py-1 rounded-md font-bold cursor-pointer transition-colors ${
+                        printFormat === '80mm' ? 'bg-emerald-500 text-white' : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      80mm Thermal
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsPrintPreviewOpen(false)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                    title="Close Preview"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Sub-toolbar: Reprint Saved Vouchers Selector & Direct Print Actions */}
+              <div className="no-print bg-slate-100 px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 flex-1 min-w-[240px]">
+                  <span className="font-bold text-slate-700 whitespace-nowrap">Reprint Saved Voucher:</span>
+                  <select
+                    value={printVoucher?.id || ''}
+                    onChange={(e) => {
+                      const pickedId = Number(e.target.value);
+                      const picked = vouchers.find((v) => v.id === pickedId);
+                      if (picked) {
+                        const autoType =
+                          Number(picked.receipt_amount || 0) > 0 || picked.transaction_type === 'Receipt'
+                            ? 'receipt'
+                            : 'payment';
+                        handleOpenPrintPreview(picked, autoType, printFormat);
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-semibold text-slate-900 max-w-xs truncate"
+                  >
+                    {printVoucher?.is_live_form_preview && (
+                      <option value={0}>
+                        Current Form Entry — #{vNo} ({partyName})
+                      </option>
+                    )}
+                    {vouchers.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        #{v.voucher_number} • {formatAppDate(v.voucher_date)} • {v.head_account_name} ({formatPKR(v.net_amount)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPrintDocType('receipt');
+                      setTimeout(() => handleExecutePrintNow(), 30);
+                    }}
+                    className={`px-3.5 py-1.5 rounded-lg font-black flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      isReceiptDoc
+                        ? 'bg-slate-900 hover:bg-slate-800 text-white shadow-xs'
+                        : 'bg-white hover:bg-slate-200 text-slate-900 border border-slate-400'
+                    }`}
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    Print Receipt ({printFormat.toUpperCase()})
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPrintDocType('payment');
+                      setTimeout(() => handleExecutePrintNow(), 30);
+                    }}
+                    className={`px-3.5 py-1.5 rounded-lg font-black flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      !isReceiptDoc
+                        ? 'bg-slate-900 hover:bg-slate-800 text-white shadow-xs'
+                        : 'bg-white hover:bg-slate-200 text-slate-900 border border-slate-400'
+                    }`}
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    Print Payment ({printFormat.toUpperCase()})
+                  </button>
+                </div>
+              </div>
+
+              {/* Document Canvas Preview Area */}
+              <div
+                id="ams-cashbook-print-preview-area"
+                className="flex-1 overflow-y-auto p-6 bg-slate-200/70 flex justify-center items-start"
+              >
+                <div className="shadow-xl bg-white">{voucherElement}</div>
+              </div>
+
+              {/* Bottom Modal Bar (Hidden in Print Mode) */}
+              <div className="no-print bg-white px-4 py-3 border-t border-slate-200 flex items-center justify-between text-xs">
+                <span className="text-slate-500 font-medium">
+                  Format: <strong>{printFormat === '80mm' ? '80mm Thermal Printer' : 'A5 Paper (148 × 210 mm)'}</strong> • Document: <strong>{isReceiptDoc ? 'Receipt Voucher' : 'Payment Voucher'}</strong>
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsPrintPreviewOpen(false)}
+                    className="px-4 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
+                  >
+                    Close Preview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExecutePrintNow()}
+                    className="px-5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-black flex items-center gap-1.5 cursor-pointer shadow-sm"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    {isReceiptDoc ? 'Print Receipt Now' : 'Print Payment Now'}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

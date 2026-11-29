@@ -36,6 +36,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useResizableColumns } from '../../hooks/useResizableColumns';
 import { useColumnOrder } from '../../hooks/useColumnOrder';
 import { SalesPrintModal } from './SalesPrintModal';
+import { UrduSalesInvoicePrintModal } from './UrduSalesInvoicePrintModal';
 import { SalesDsrReportModal } from './SalesDsrReportModal';
 import { NumericInput } from '../common/NumericInput';
 import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
@@ -126,6 +127,7 @@ export function createEmptyRow(): DatasheetRow {
     barcode: '',
     company_name: '',
     item_name: '',
+    item_name_urdu: '',
     packing: '',
     strips_per_box: 1,
     units_per_strip: 1,
@@ -684,6 +686,8 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   // Printing, DSR Report & SMS State
   const [printInvoice, setPrintInvoice] = useState<SalesInvoiceRecord | null>(null);
   const [printFormat, setPrintFormat] = useState<'a4' | '80mm' | '58mm'>('a4');
+  const [urduPrintInvoice, setUrduPrintInvoice] = useState<SalesInvoiceRecord | null>(null);
+  const [urduPrintFormat, setUrduPrintFormat] = useState<'a4' | '80mm'>('a4');
   const [preferredThermalWidth, setPreferredThermalWidth] = useState<'80mm' | '58mm'>('80mm');
   const [autoExportPdfOnOpen, setAutoExportPdfOnOpen] = useState<boolean>(false);
   const [showDsrModal, setShowDsrModal] = useState<boolean>(false);
@@ -1502,6 +1506,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               barcode: String(line.barcode || catVariant?.barcode || catMatch?.barcode || ''),
               company_name: String(line.company_name || catMatch?.company_name || ''),
               item_name: String(line.item_name || catMatch?.item_name || 'Medicine Item'),
+              item_name_urdu: String(line.item_name_urdu || catMatch?.item_name_urdu || ''),
               packing: String(line.packing || catVariant?.effective_packing || catMatch?.packing || '1x1'),
               strips_per_box: catMatch?.strips_per_box || 1,
               units_per_strip:
@@ -2067,6 +2072,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         barcode: chosenVariant?.barcode || item.barcode || '',
         company_name: item.company_name || '',
         item_name: item.item_name,
+        item_name_urdu: item.item_name_urdu || '',
         packing: effPacking,
         strips_per_box: item.strips_per_box || 1,
         units_per_strip: Number(item.tablets_per_strip || item.units_per_strip || 1),
@@ -4286,6 +4292,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         item_code: r.item_code,
         company_name: r.company_name,
         item_name: r.item_name,
+        item_name_urdu:
+          r.item_name_urdu ||
+          catalogItems.find((c) => Number(c.id) === Number(r.item_id))?.item_name_urdu ||
+          '',
         packing: r.packing,
         units_per_pack: r.units_per_pack,
         batch_number: r.batch_number,
@@ -4315,6 +4325,129 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     };
     setPrintFormat(format);
     setPrintInvoice(previewRecord);
+  };
+
+  // Open Complete Urdu Sales Invoice Print Preview (without modifying or duplicating transactions)
+  const handleOpenCurrentUrduInvoicePreview = async (format: 'a4' | '80mm' = 'a4') => {
+    const activeLines = rows.filter((r) => isSalesRowPopulated(r));
+    if (activeLines.length === 0) {
+      // If active form was just cleared after saving, open the most recently saved invoice in Urdu
+      try {
+        setErrorMsg(null);
+        const listRes = await api.getSales({ status: 'completed', pageSize: 1 });
+        const last = listRes.data?.[0];
+        if (last) {
+          const details: any = await api.getSaleDetails(last.id);
+          const inv = details?.data || details?.invoice || details?.sale || last;
+          setUrduPrintFormat(format);
+          setUrduPrintInvoice({
+            ...inv,
+            items:
+              (Array.isArray(inv?.items) && inv.items.length > 0 ? inv.items : details?.items) || [],
+          });
+          return;
+        }
+      } catch {
+        // fall through to validation error
+      }
+      setErrorMsg(
+        'No items in the current Sales Invoice. Please add at least one item before clicking اردو بل پرنٹ کریں.'
+      );
+      return;
+    }
+    setErrorMsg(null);
+    const previewRecord: SalesInvoiceRecord = {
+      id: editingSaleId || 0,
+      invoice_number: invoiceNumber || 'DRAFT',
+      invoice_date: invoiceDate,
+      customer_account_id: customerAccountId || 0,
+      customer_name:
+        customerAccountId > 0
+          ? selectedCustomer?.account_name || 'Walk-in Cash Customer'
+          : 'Walk-in Cash Customer',
+      buyer_name: buyerName.trim(),
+      customer_code: selectedCustomer?.account_code || '',
+      customer_phone: selectedCustomer?.phone || '',
+      customer_address: selectedCustomer?.address || '',
+      customer_filer_status: customerFilerStatus,
+      salesman_id: salesmanId,
+      salesman: salesman || 'Counter Pharmacist',
+      deliveryman_id: deliverymanId,
+      deliveryman_name: deliverymanName || null,
+      delivery_status: deliveryStatus,
+      delivery_charges: deliveryCharges,
+      delivery_notes: deliveryNotes || null,
+      invoice_type: invoiceType,
+      payment_mode: paymentMode,
+      payment_account_id: paymentAccountId,
+      gross_total: grossAmount,
+      item_discount_amount: itemDiscountTotal,
+      invoice_discount_percent: invoiceDiscountPercent,
+      invoice_discount_amount: computedInvoiceDiscAmt,
+      discount_amount: totalDiscount,
+      taxable_amount: taxableAmount,
+      gst_amount: gstAmount,
+      advance_tax_applicable: advanceTaxApplicable ? 1 : 0,
+      advance_tax_rate: effectiveAdvTaxRate,
+      advance_tax_amount: advanceTaxAmount,
+      is_tax_overridden: isTaxOverridden ? 1 : 0,
+      tax_override_reason: taxOverrideReason || null,
+      tax_amount: totalTax,
+      net_total: netInvoiceAmount,
+      previous_customer_balance: prevCustomerBalance,
+      previous_balance_type: prevBalanceType,
+      total_receivable: totalReceivable,
+      paid_amount: paidAmount,
+      balance_amount: remainingBalance,
+      allow_negative_stock: allowNegativeStock ? 1 : 0,
+      journal_entry_id: null,
+      payment_journal_entry_id: null,
+      status: editingSaleId ? 'completed' : 'draft',
+      remarks: remarks || '',
+      items: activeLines.map((r, idx) => ({
+        id: idx + 1,
+        sale_id: editingSaleId || 0,
+        item_id: Number(r.item_id || 0),
+        variant_id: r.variant_id || null,
+        variant_code: r.variant_code || '',
+        variant_name: r.variant_name || '',
+        inventory_id: r.inventory_id,
+        item_code: r.item_code,
+        company_name: r.company_name,
+        item_name: r.item_name,
+        item_name_urdu:
+          r.item_name_urdu ||
+          catalogItems.find((c) => Number(c.id) === Number(r.item_id))?.item_name_urdu ||
+          '',
+        packing: r.packing,
+        units_per_pack: r.units_per_pack,
+        batch_number: r.batch_number,
+        expiry_date: r.expiry_date,
+        available_stock_packs: r.available_stock_packs,
+        available_stock_units: r.available_stock_units,
+        quantity: r.quantity,
+        bonus_quantity: Number(r.bonus_quantity || 0),
+        unit_price: r.unit_price,
+        discount_1_percent: r.discount_1_percent,
+        discount_2_percent: r.discount_2_percent,
+        net_rate: r.net_rate,
+        discount_percent: r.discount_percent,
+        discount_amount: r.discount_amount,
+        loose_quantity: r.loose_quantity,
+        loose_rate: r.loose_rate,
+        total_units: r.total_units,
+        gross_amount: r.gross_amount,
+        taxable_amount: r.taxable_amount,
+        tax_type: r.tax_type || 'percentage',
+        tax_value: Number(r.tax_value ?? r.tax_percent ?? 0),
+        tax_percent: r.tax_percent,
+        tax_amount: r.tax_amount,
+        line_total: r.line_total,
+        remarks: String(r.remarks || ''),
+      })),
+    };
+    setUrduPrintFormat(format);
+    setUrduPrintInvoice(previewRecord);
   };
 
   // Export Active Sales Invoice (or Saved Sales Invoices) to Formatted Multi-Sheet Excel (.xlsx)
@@ -5906,10 +6039,25 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             type="button"
             onClick={() => handleOpenCurrentInvoicePreview('a4')}
             className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-            title="Print Preview (A4 & Thermal)"
+            title="Print English Invoice Preview (A4 & Thermal)"
           >
             <Eye className="w-3.5 h-3.5" />
             <span>Preview</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleOpenCurrentUrduInvoicePreview('a4')}
+            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+            title="اردو بل پرنٹ کریں (Print Urdu Invoice - A4 & 80mm)"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            <span
+              style={{
+                fontFamily: "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Jameel Noori Nastaleeq', serif",
+              }}
+            >
+              اردو بل پرنٹ کریں
+            </span>
           </button>
           <button
             type="button"
@@ -7754,6 +7902,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   type="button"
                   onClick={() => handleOpenCurrentInvoicePreview('a4')}
                   className="py-1.5 px-2 rounded-lg bg-sky-700 hover:bg-sky-600 text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+                  title="Print English Invoice"
                 >
                   <Eye className="w-3.5 h-3.5" />
                   <span>Print</span>
@@ -7776,6 +7925,24 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <span>Reprint</span>
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => void handleOpenCurrentUrduInvoicePreview('a4')}
+                className="w-full py-2 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-500/70 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer shadow-sm transition-colors"
+                title="اردو بل پرنٹ کریں (Print Complete Urdu Invoice)"
+              >
+                <Printer className="w-3.5 h-3.5 text-emerald-200" />
+                <span
+                  className="text-sm leading-relaxed"
+                  style={{
+                    fontFamily:
+                      "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Jameel Noori Nastaleeq', serif",
+                  }}
+                >
+                  اردو بل پرنٹ کریں
+                </span>
+              </button>
 
               {rows.some((r) => r.item_id) && (
                 <div className="w-full flex">
@@ -9577,6 +9744,26 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     <Printer className="w-3 h-3" />
                     Reprint
                   </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleOpenCurrentUrduInvoicePreview(
+                        selectedPrintFormat === '80mm' ? '80mm' : 'a4'
+                      )
+                    }
+                    className="px-2.5 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-500 font-bold flex items-center gap-1 cursor-pointer"
+                    title="اردو بل پرنٹ کریں (Print Complete Urdu Invoice)"
+                  >
+                    <Printer className="w-3 h-3" />
+                    <span
+                      style={{
+                        fontFamily:
+                          "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Jameel Noori Nastaleeq', serif",
+                      }}
+                    >
+                      اردو بل پرنٹ کریں
+                    </span>
+                  </button>
                 </div>
 
                 <input
@@ -10507,6 +10694,15 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             setPrintInvoice(null);
             setAutoExportPdfOnOpen(false);
           }}
+        />
+      )}
+
+      {/* ================= MODAL 5B: COMPLETE URDU INVOICE PRINT PREVIEW (A4 / 80mm) ================= */}
+      {urduPrintInvoice && (
+        <UrduSalesInvoicePrintModal
+          invoice={urduPrintInvoice}
+          initialFormat={urduPrintFormat}
+          onClose={() => setUrduPrintInvoice(null)}
         />
       )}
 

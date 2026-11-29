@@ -11,6 +11,7 @@ import { ensureCitiesTableAndSync } from '../routes/accounts.ts';
 import { ensureItemCompaniesTableAndSync } from '../routes/items.ts';
 import { getDbResetEpoch } from './resetState.ts';
 import { classifyItemCategory } from '../utils/itemCategory.ts';
+import { convertEnglishItemNameToUrdu } from '../utils/urduTransliteration.ts';
 
 export interface MigrationResult {
   success: boolean;
@@ -167,6 +168,8 @@ export function runMigrations(): MigrationResult {
     '036_item_tax_type_and_value',
     '037_auto_item_category_classification',
     '038_sequential_line_discounts',
+    '039_operating_mode_and_sync_conflicts',
+    '040_item_name_urdu_column',
   ];
 
   // CRITICAL DB PROTECTION: Before executing any pending migration on an existing database,
@@ -4870,6 +4873,42 @@ export function runMigrations(): MigrationResult {
       );
     }
 
+    // Migration 40: Add item_name_urdu column to items table and non-destructively backfill empty Urdu item names
+    const migrationName40 = '040_item_name_urdu_column';
+    const applied40 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName40);
+
+    const itemCols40 = (
+      db.prepare('PRAGMA table_info(items)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (itemCols40.length > 0 && !itemCols40.includes('item_name_urdu')) {
+      db.exec("ALTER TABLE items ADD COLUMN item_name_urdu TEXT DEFAULT '';");
+    }
+
+    if (!applied40) {
+      const existingItemsForUrdu = db
+        .prepare("SELECT id, item_name, COALESCE(item_name_urdu, '') as item_name_urdu FROM items")
+        .all() as Array<{ id: number; item_name: string | null; item_name_urdu: string }>;
+
+      const updateUrduStmt = db.prepare('UPDATE items SET item_name_urdu = ? WHERE id = ?');
+      const applyUrduTx = db.transaction(() => {
+        for (const row of existingItemsForUrdu) {
+          if (!String(row.item_name_urdu || '').trim() && String(row.item_name || '').trim()) {
+            const autoUrdu = convertEnglishItemNameToUrdu(String(row.item_name || ''));
+            if (autoUrdu) {
+              updateUrduStmt.run(autoUrdu, row.id);
+            }
+          }
+        }
+        db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+          migrationName40,
+          40
+        );
+      });
+      applyUrduTx();
+    }
+
     const tables = db
       .prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC"
@@ -4883,7 +4922,7 @@ export function runMigrations(): MigrationResult {
 
     return {
       success: true,
-      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}`,
+      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}`,
       tablesVerified: tables.length,
       newlyAppliedCount,
       preMigrationBackupPath,

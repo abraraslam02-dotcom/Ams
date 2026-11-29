@@ -54,6 +54,7 @@ type ColKey =
   | 'row_num'
   | 'item_code'
   | 'item_name'
+  | 'item_name_urdu'
   | 'company_name'
   | 'generic_name'
   | 'category'
@@ -82,6 +83,7 @@ type ColKey =
 
 const EDITABLE_COLS: ColKey[] = [
   'item_name',
+  'item_name_urdu',
   'company_name',
   'generic_name',
   'category',
@@ -109,6 +111,7 @@ const DEFAULT_COL_WIDTHS: Record<ColKey, number> = {
   row_num: 48,
   item_code: 102,
   item_name: 225,
+  item_name_urdu: 210,
   company_name: 155,
   generic_name: 165,
   category: 130,
@@ -140,6 +143,7 @@ const MIN_COL_WIDTHS: Partial<Record<ColKey, number>> = {
   row_num: 42,
   item_code: 82,
   item_name: 140,
+  item_name_urdu: 140,
   company_name: 100,
   generic_name: 100,
   category: 95,
@@ -170,6 +174,7 @@ const MIN_COL_WIDTHS: Partial<Record<ColKey, number>> = {
 const TRACKED_DIFF_FIELDS: Array<keyof Item> = [
   'company_name',
   'item_name',
+  'item_name_urdu',
   'generic_name',
   'category',
   'carton',
@@ -1464,10 +1469,10 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
               {/* Group Header Row */}
               <tr className="bg-slate-800 text-white text-[10px] font-bold tracking-wide">
                 <th
-                  colSpan={6}
+                  colSpan={7}
                   className="py-1 px-2 text-left border-r border-slate-600 sticky left-0 z-40 bg-slate-800"
                 >
-                  Item Identity &amp; Classification
+                  Item Identity &amp; Classification (English &amp; Urdu)
                 </th>
                 <th
                   colSpan={7}
@@ -1491,11 +1496,12 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
                     { key: 'item_code', label: 'Code (Locked)', align: 'left', stickyLeft: stickyLeftItemCode },
                     {
                       key: 'item_name',
-                      label: 'Item Name *',
+                      label: 'Item Name (English) *',
                       align: 'left',
                       stickyLeft: stickyLeftItemName,
                       shadowRight: true,
                     },
+                    { key: 'item_name_urdu', label: 'Item Name (Urdu) / اردو نام', align: 'right' },
                     { key: 'company_name', label: 'Company *', align: 'left' },
                     { key: 'generic_name', label: 'Generic Name', align: 'left' },
                     { key: 'category', label: 'Category *', align: 'left' },
@@ -1576,13 +1582,13 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
             <tbody>
               {loading && allItems.length === 0 ? (
                 <tr>
-                  <td colSpan={28} className="py-12 text-center text-slate-500 text-xs">
+                  <td colSpan={29} className="py-12 text-center text-slate-500 text-xs">
                     Loading all registered items into Datasheet View...
                   </td>
                 </tr>
               ) : filteredRows.length === 0 ? (
                 <tr>
-                  <td colSpan={28} className="py-12 text-center text-slate-500 text-xs">
+                  <td colSpan={29} className="py-12 text-center text-slate-500 text-xs">
                     <div className="space-y-2">
                       <p className="font-semibold text-slate-700">No items match the current datasheet filters.</p>
                       <div className="flex items-center justify-center gap-2">
@@ -1615,7 +1621,7 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
                 <>
                   {topSpacerHeight > 0 && (
                     <tr aria-hidden="true">
-                      <td colSpan={28} style={{ height: `${topSpacerHeight}px`, padding: 0, border: 0 }} />
+                      <td colSpan={29} style={{ height: `${topSpacerHeight}px`, padding: 0, border: 0 }} />
                     </tr>
                   )}
 
@@ -1707,6 +1713,25 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
                             onKeyDown={(e) => handleCellKeyDown(e, rowIndex, item.id, 'item_name')}
                             onPaste={(e) => handleCellPaste(e, rowIndex, 'item_name')}
                             className={inputClass('item_name', 'left', 'font-semibold text-slate-900')}
+                          />
+                        </td>
+
+                        {/* Item Name (Urdu) */}
+                        <td className={`border-r border-slate-200 p-0 ${cellBg('item_name_urdu', '')}`}>
+                          <input
+                            ref={(el) => registerCellRef(item.id, 'item_name_urdu', el)}
+                            type="text"
+                            dir="rtl"
+                            value={item.item_name_urdu || ''}
+                            onFocus={() => setActiveCell({ rowId: item.id, colKey: 'item_name_urdu' })}
+                            onChange={(e) => applyRowPatch(item.id, { item_name_urdu: e.target.value })}
+                            onKeyDown={(e) => handleCellKeyDown(e, rowIndex, item.id, 'item_name_urdu')}
+                            onPaste={(e) => handleCellPaste(e, rowIndex, 'item_name_urdu')}
+                            style={{
+                              fontFamily:
+                                "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Jameel Noori Nastaleeq', serif",
+                            }}
+                            className={inputClass('item_name_urdu', 'left', 'text-right font-semibold text-emerald-950')}
                           />
                         </td>
 
@@ -2202,7 +2227,7 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
 
                   {bottomSpacerHeight > 0 && (
                     <tr aria-hidden="true">
-                      <td colSpan={28} style={{ height: `${bottomSpacerHeight}px`, padding: 0, border: 0 }} />
+                      <td colSpan={29} style={{ height: `${bottomSpacerHeight}px`, padding: 0, border: 0 }} />
                     </tr>
                   )}
                 </>

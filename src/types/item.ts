@@ -110,6 +110,7 @@ export interface Item {
   item_code: string;
   company_name: string;
   item_name: string;
+  item_name_urdu?: string | null;
   generic_name: string | null;
   category: string;
   packing: string;

@@ -17,6 +17,10 @@ import {
 } from '../services/itemVariantService.ts';
 import { resolveItemTaxConfig, type ItemTaxType } from '../utils/taxCalculation.ts';
 import { classifyItemCategory } from '../utils/itemCategory.ts';
+import {
+  convertEnglishItemNameToUrdu,
+  translateItemNameToUrduService,
+} from '../utils/urduTransliteration.ts';
 
 export const itemsRouter = Router();
 
@@ -25,6 +29,7 @@ export interface ItemRow {
   item_code: string;
   company_name: string;
   item_name: string;
+  item_name_urdu?: string | null;
   generic_name: string | null;
   category: string;
   packing: string;
@@ -195,6 +200,7 @@ function enrichItemWithPacking(it: ItemRow) {
   const taxCfg = resolveItemTaxConfig(it);
   return {
     ...it,
+    item_name_urdu: String(it.item_name_urdu ?? ''),
     tax_type: taxCfg.tax_type,
     tax_value: taxCfg.tax_value,
     tax_percent: taxCfg.tax_percent,
@@ -556,6 +562,35 @@ itemsRouter.get('/next-code', (_req: Request, res: Response) => {
   } catch (error: unknown) {
     const errorMsg = error instanceof Error ? error.message : String(error);
     return res.status(500).json({ success: false, error: `Failed to generate next item code: ${errorMsg}` });
+  }
+});
+
+/**
+ * POST /api/items/translate-urdu
+ * Automatically converts an English medicine/item name into Urdu script
+ */
+itemsRouter.post('/translate-urdu', async (req: Request, res: Response) => {
+  try {
+    const englishName = String(req.body?.item_name ?? req.body?.text ?? '').trim();
+    if (!englishName) {
+      return res.json({ success: true, item_name_urdu: '', source: 'pharma_engine' });
+    }
+    const { urduName, source } = await translateItemNameToUrduService(englishName);
+    return res.json({
+      success: true,
+      item_name: englishName,
+      item_name_urdu: urduName,
+      source,
+    });
+  } catch (error: unknown) {
+    const fallbackUrdu = convertEnglishItemNameToUrdu(
+      String(req.body?.item_name ?? req.body?.text ?? '')
+    );
+    return res.json({
+      success: true,
+      item_name_urdu: fallbackUrdu,
+      source: 'pharma_engine',
+    });
   }
 });
 
@@ -1528,6 +1563,7 @@ itemsRouter.post('/', (req: Request, res: Response) => {
       item_code,
       company_name,
       item_name,
+      item_name_urdu,
       generic_name = '',
       category,
       packing = '1x1',
@@ -1565,7 +1601,12 @@ itemsRouter.post('/', (req: Request, res: Response) => {
     if (!item_name || String(item_name).trim().length === 0) {
       return res.status(400).json({ success: false, error: 'Item Name is required.' });
     }
-    const resolvedCategory = classifyItemCategory(String(item_name).trim());
+    const cleanEnglishName = String(item_name).trim();
+    const resolvedUrduName =
+      item_name_urdu !== undefined && String(item_name_urdu).trim().length > 0
+        ? String(item_name_urdu).trim()
+        : convertEnglishItemNameToUrdu(cleanEnglishName);
+    const resolvedCategory = classifyItemCategory(cleanEnglishName);
 
     const packingConfig = resolveMultiLevelPackingConfig({
       packing,
@@ -1622,17 +1663,18 @@ itemsRouter.post('/', (req: Request, res: Response) => {
 
       const insertSql = `
         INSERT INTO items (
-          item_code, company_name, item_name, generic_name, category, packing,
+          item_code, company_name, item_name, item_name_urdu, generic_name, category, packing,
           carton, boxes_per_carton, strips_per_box, tablets_per_strip, units_per_strip, units_per_pack, purchase_unit,
           barcode, purchase_price, trade_price, wholesale_price, retail_price, loose_rate, discount_percent, tax_type, tax_value, tax_percent,
           opening_stock, minimum_stock, rack_number, has_variants, image_id, image_url, thumbnail_url, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `;
 
       const result = db.prepare(insertSql).run(
         finalCode,
         canonicalCompany,
-        String(item_name).trim(),
+        cleanEnglishName,
+        resolvedUrduName,
         generic_name ? String(generic_name).trim() : null,
         resolvedCategory,
         packingConfig.packing,
@@ -1832,6 +1874,13 @@ itemsRouter.put('/bulk-update', (req: Request, res: Response) => {
           nextItemName = cleanName;
         }
 
+        let nextItemNameUrdu = String(existingItem.item_name_urdu ?? '');
+        if (changes.item_name_urdu !== undefined) {
+          nextItemNameUrdu = String(changes.item_name_urdu ?? '').trim();
+        } else if (changes.item_name !== undefined && !nextItemNameUrdu.trim()) {
+          nextItemNameUrdu = convertEnglishItemNameToUrdu(nextItemName);
+        }
+
         let nextGenericName = existingItem.generic_name;
         if (changes.generic_name !== undefined) {
           const cleanGen = String(changes.generic_name ?? '').trim();
@@ -1987,6 +2036,10 @@ itemsRouter.put('/bulk-update', (req: Request, res: Response) => {
         if (changes.item_name !== undefined) {
           setClauses.push('item_name = ?');
           params.push(nextItemName);
+        }
+        if (changes.item_name_urdu !== undefined || (changes.item_name !== undefined && !String(existingItem.item_name_urdu ?? '').trim())) {
+          setClauses.push('item_name_urdu = ?');
+          params.push(nextItemNameUrdu);
         }
         if (changes.generic_name !== undefined) {
           setClauses.push('generic_name = ?');
@@ -2147,6 +2200,7 @@ itemsRouter.put('/:id', (req: Request, res: Response) => {
       item_code,
       company_name,
       item_name,
+      item_name_urdu,
       generic_name,
       category,
       packing,
@@ -2285,6 +2339,7 @@ itemsRouter.put('/:id', (req: Request, res: Response) => {
         item_code = ?,
         company_name = ?,
         item_name = ?,
+        item_name_urdu = ?,
         generic_name = ?,
         category = ?,
         packing = ?,
@@ -2323,12 +2378,17 @@ itemsRouter.put('/:id', (req: Request, res: Response) => {
         : existingItem.company_name;
 
     const resolvedItemName = item_name !== undefined ? String(item_name).trim() : existingItem.item_name;
+    const resolvedItemNameUrdu =
+      item_name_urdu !== undefined
+        ? String(item_name_urdu ?? '').trim()
+        : String(existingItem.item_name_urdu ?? '').trim() || convertEnglishItemNameToUrdu(resolvedItemName);
     const resolvedCategory = classifyItemCategory(resolvedItemName);
 
     db.prepare(updateSql).run(
       cleanCode,
       resolvedCompany,
       resolvedItemName,
+      resolvedItemNameUrdu,
       generic_name !== undefined ? (generic_name ? String(generic_name).trim() : null) : existingItem.generic_name,
       resolvedCategory,
       finalPacking,

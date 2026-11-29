@@ -1038,12 +1038,13 @@ salesRouter.get('/', (req: Request, res: Response) => {
             si.*,
             COALESCE(NULLIF(TRIM(si.company_name), ''), i.company_name, '') as company_name,
             COALESCE(NULLIF(TRIM(si.item_name), ''), i.item_name, '') as item_name,
+            COALESCE(NULLIF(TRIM(i.item_name_urdu), ''), '') as item_name_urdu,
             COALESCE(NULLIF(TRIM(si.item_code), ''), i.item_code, '') as item_code,
             COALESCE(NULLIF(TRIM(si.variant_code), ''), iv.variant_code, NULL) as variant_code,
             COALESCE(NULLIF(TRIM(si.variant_name), ''), iv.variant_name, NULL) as variant_name,
             COALESCE(NULLIF(TRIM(iv.thumbnail_url), ''), NULLIF(TRIM(iv.image_url), ''), i.thumbnail_url, i.image_url, '') as thumbnail_url
           FROM sale_items si
-          LEFT JOIN items i ON si.item_id = i.id
+          LEFT JOIN items i ON (si.item_id = i.id OR (COALESCE(si.item_id, 0) = 0 AND LOWER(TRIM(si.item_code)) = LOWER(TRIM(i.item_code))))
           LEFT JOIN item_variants iv ON iv.id = si.variant_id
           WHERE si.sale_id IN (${placeholders})
           ORDER BY si.sale_id DESC, si.id ASC
@@ -1842,12 +1843,13 @@ salesRouter.get('/:id', (req: Request, res: Response, next) => {
         SELECT
           si.*,
           COALESCE(NULLIF(TRIM(si.company_name), ''), i.company_name, '') as company_name,
+          COALESCE(NULLIF(TRIM(i.item_name_urdu), ''), '') as item_name_urdu,
           COALESCE(NULLIF(TRIM(si.variant_code), ''), iv.variant_code, NULL) as variant_code,
           COALESCE(NULLIF(TRIM(si.variant_name), ''), iv.variant_name, NULL) as variant_name,
           COALESCE(NULLIF(TRIM(iv.thumbnail_url), ''), NULLIF(TRIM(iv.image_url), ''), i.thumbnail_url, i.image_url, '') as thumbnail_url,
           (si.total_units - si.returned_total_units) as eligible_return_units
         FROM sale_items si
-        LEFT JOIN items i ON si.item_id = i.id
+        LEFT JOIN items i ON (si.item_id = i.id OR (COALESCE(si.item_id, 0) = 0 AND LOWER(TRIM(si.item_code)) = LOWER(TRIM(i.item_code))))
         LEFT JOIN item_variants iv ON iv.id = si.variant_id
         WHERE si.sale_id = ?
         ORDER BY si.id ASC

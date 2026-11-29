@@ -761,6 +761,20 @@ export const ItemsMasterView: React.FC<ItemsMasterViewProps> = ({
                             </button>
                           )}
                         </div>
+                        {item.item_name_urdu && (
+                          <div
+                            dir="rtl"
+                            lang="ur"
+                            style={{
+                              fontFamily: "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', Tahoma, sans-serif",
+                              lineHeight: '1.7',
+                            }}
+                            className="text-xs font-bold text-emerald-800 truncate text-right mt-0.5"
+                            title={item.item_name_urdu}
+                          >
+                            {item.item_name_urdu}
+                          </div>
+                        )}
                         {item.generic_name && (
                           <div className="text-[11px] text-slate-500 truncate" title={item.generic_name}>
                             {item.generic_name}

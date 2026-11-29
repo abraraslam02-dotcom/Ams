@@ -1,22 +1,24 @@
 import { formatAppDate, replaceIsoDatesInText } from './formatters';
 
-export type PaperSizeOption = 'a4' | 'legal' | '80mm' | '58mm';
+export type PaperSizeOption = 'a4' | 'a5' | 'legal' | '80mm' | '58mm';
 export type PageOrientationOption = 'portrait' | 'landscape';
 export type PageMarginOption = 'none' | 'minimum' | 'compact' | 'standard';
 export type FontSizeScaleOption = 'small' | 'normal' | 'large';
 
 /**
- * Five independent printing configurations supported by Abrar Medical Store ERP:
+ * Printing configurations supported by Abrar Medical Store ERP:
  * 1. A4 Sales Invoices (210mm x 297mm)
  * 2. A4 Purchase Invoices (210mm x 297mm)
  * 3. A4 Reports (210mm x 297mm)
- * 4. 80mm Thermal Invoices (80mm x auto dynamic height)
- * 5. 58mm Thermal Invoices (58mm x auto dynamic height)
+ * 4. A5 Accounting Vouchers (148mm x 210mm)
+ * 5. 80mm Thermal Invoices & Vouchers (80mm x auto dynamic height)
+ * 6. 58mm Thermal Invoices (58mm x auto dynamic height)
  */
 export type PrintConfigurationProfileId =
   | 'a4-sales-invoice'
   | 'a4-purchase-invoice'
   | 'a4-report'
+  | 'a5-voucher'
   | 'thermal-80mm'
   | 'thermal-58mm';
 
@@ -81,6 +83,20 @@ export const PRINT_CONFIGURATION_PROFILES: Record<
     previewMinHeightCss: (o) => (o === 'landscape' ? '210mm' : '297mm'),
     isThermal: false,
   },
+  'a5-voucher': {
+    id: 'a5-voucher',
+    label: 'A5 Accounting Voucher (148 × 210 mm)',
+    paperSize: 'a5',
+    widthMm: 148,
+    heightMm: 210,
+    defaultMargin: 'compact',
+    defaultOrientation: 'portrait',
+    pageSizeCss: (o) => (o === 'landscape' ? '210mm 148mm' : '148mm 210mm'),
+    printableWidthCss: (o) => (o === 'landscape' ? '198mm' : '136mm'),
+    previewWidthCss: (o) => (o === 'landscape' ? '210mm' : '148mm'),
+    previewMinHeightCss: (o) => (o === 'landscape' ? '148mm' : '210mm'),
+    isThermal: false,
+  },
   'thermal-80mm': {
     id: 'thermal-80mm',
     label: '80mm Thermal Receipt (80mm × 297)',
@@ -117,6 +133,7 @@ export function resolvePrintConfigurationProfile(
 ): PrintConfigurationSpec {
   if (paperSize === '80mm') return PRINT_CONFIGURATION_PROFILES['thermal-80mm'];
   if (paperSize === '58mm') return PRINT_CONFIGURATION_PROFILES['thermal-58mm'];
+  if (paperSize === 'a5') return PRINT_CONFIGURATION_PROFILES['a5-voucher'];
   if (category === 'sales') return PRINT_CONFIGURATION_PROFILES['a4-sales-invoice'];
   if (category === 'purchase') return PRINT_CONFIGURATION_PROFILES['a4-purchase-invoice'];
   return PRINT_CONFIGURATION_PROFILES['a4-report'];
@@ -289,6 +306,10 @@ export function executePrintElement(element: HTMLElement | null, config: PrintJo
       ? `80mm ${thermalContentHeightMm}mm`
       : paperSize === '58mm'
       ? `58mm ${thermalContentHeightMm}mm`
+      : paperSize === 'a5'
+      ? orientation === 'landscape'
+        ? '210mm 148mm'
+        : '148mm 210mm'
       : orientation === 'landscape'
       ? '297mm 210mm'
       : '210mm 297mm';
@@ -298,6 +319,10 @@ export function executePrintElement(element: HTMLElement | null, config: PrintJo
       ? '80mm'
       : paperSize === '58mm'
       ? '58mm'
+      : paperSize === 'a5'
+      ? orientation === 'landscape'
+        ? '198mm'
+        : '136mm'
       : orientation === 'landscape'
       ? '281mm'
       : '194mm';

@@ -29,11 +29,16 @@ export interface CashBookVoucher {
   head_account_name: string;
   head_group?: string;
   head_balance?: number;
+  head_previous_balance?: number;
+  head_previous_balance_type?: 'Debit' | 'Credit';
+  head_current_balance?: number;
+  head_current_balance_type?: 'Debit' | 'Credit';
   cash_bank_account_id: number;
   cash_bank_account_code: string;
   cash_bank_account_name: string;
   cb_group?: string;
   cb_balance?: number;
+  payment_mode_label?: string;
   receipt_amount: number;
   payment_amount: number;
   net_amount: number;

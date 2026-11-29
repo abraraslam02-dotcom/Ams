@@ -2,7 +2,7 @@ import { getPakistanDateISO } from '../utils/pakistanTime.ts';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getDatabase } from '../db/connection.ts';
-import { recalculateAccountBalance } from './accounts.ts';
+import { recalculateAccountBalance, POSTED_INVOICE_JE_FILTER_SQL } from './accounts.ts';
 import { authenticateToken } from '../middleware/authMiddleware.ts';
 import { assertPeriodOpen } from '../utils/periodLock.ts';
 
@@ -10,6 +10,111 @@ export const cashBookRouter = Router();
 
 function round2(val: number): number {
   return Math.round(val * 100) / 100;
+}
+
+/**
+ * Read-only helper to compute the Head Account's Previous Balance (before this voucher)
+ * and Current Balance (immediately after this voucher) plus Payment Mode label for printing.
+ * Does not modify any database records or tables.
+ */
+function enrichVoucherWithHeadBalances(db: any, v: Record<string, any> | undefined): Record<string, any> | undefined {
+  if (!v) return v;
+  try {
+    const headAccId = Number(v.head_account_id || 0);
+    const cbAccId = Number(v.cash_bank_account_id || 0);
+    const headAcc = headAccId
+      ? (db
+          .prepare(
+            'SELECT id, account_code, account_name, account_group, opening_balance, opening_balance_type, current_balance, current_balance_type FROM accounts WHERE id = ?'
+          )
+          .get(headAccId) as Record<string, any> | undefined)
+      : undefined;
+    const cbAcc = cbAccId
+      ? (db
+          .prepare('SELECT id, account_code, account_name, account_group FROM accounts WHERE id = ?')
+          .get(cbAccId) as Record<string, any> | undefined)
+      : undefined;
+
+    const cbGroup = String(v.cb_group || cbAcc?.account_group || '');
+    const cbName = String(v.cash_bank_account_name || cbAcc?.account_name || 'Cash in Hand');
+    const isBank = cbGroup === 'Bank' || cbName.toLowerCase().includes('bank');
+    const payment_mode_label = isBank
+      ? v.reference_number
+        ? `Bank (${cbName} • Ref: ${v.reference_number})`
+        : `Bank (${cbName})`
+      : `Cash (${cbName})`;
+
+    if (!headAcc) {
+      return {
+        ...v,
+        payment_mode_label,
+        head_previous_balance: 0,
+        head_previous_balance_type: 'Debit',
+        head_current_balance: 0,
+        head_current_balance_type: 'Debit',
+      };
+    }
+
+    const openBal = round2(Math.max(0, Number(headAcc.opening_balance || 0)));
+    const openType: 'Debit' | 'Credit' = headAcc.opening_balance_type === 'Credit' ? 'Credit' : 'Debit';
+    const openSigned = openType === 'Credit' ? -openBal : openBal;
+
+    const recAmt = round2(Math.max(0, Number(v.receipt_amount || 0)));
+    const payAmt = round2(Math.max(0, Number(v.payment_amount || 0)));
+    const voucherDeltaSigned = recAmt > 0 ? -recAmt : payAmt;
+
+    const jeId = Number(v.journal_entry_id || 0);
+    const vDate = String(v.voucher_date || getPakistanDateISO()).trim();
+
+    let prevSigned = 0;
+    if (jeId > 0) {
+      const priorRow = db
+        .prepare(`
+          SELECT
+            COALESCE(SUM(jl.debit_amount), 0) as tx_dr,
+            COALESCE(SUM(jl.credit_amount), 0) as tx_cr
+          FROM journal_entry_lines jl
+          INNER JOIN journal_entries je ON je.id = jl.journal_entry_id
+          WHERE jl.account_id = ?
+            AND je.status = 'posted'
+            AND je.reference_type != 'OPENING_BALANCE'
+            AND ${POSTED_INVOICE_JE_FILTER_SQL}
+            AND je.id != ?
+            AND (
+              DATE(je.entry_date) < DATE(?)
+              OR (DATE(je.entry_date) = DATE(?) AND je.id < ?)
+            )
+        `)
+        .get(headAccId, jeId, vDate, vDate, jeId) as { tx_dr: number; tx_cr: number } | undefined;
+
+      const priorNet = round2(Number(priorRow?.tx_dr || 0) - Number(priorRow?.tx_cr || 0));
+      prevSigned = round2(openSigned + priorNet);
+    } else {
+      const currBal = round2(Math.max(0, Number(headAcc.current_balance || 0)));
+      const currType: 'Debit' | 'Credit' = headAcc.current_balance_type === 'Credit' ? 'Credit' : 'Debit';
+      const currSignedFromAcc = currType === 'Credit' ? -currBal : currBal;
+      prevSigned = round2(currSignedFromAcc - voucherDeltaSigned);
+    }
+
+    const currSigned = round2(prevSigned + voucherDeltaSigned);
+    const head_previous_balance = Math.abs(prevSigned);
+    const head_previous_balance_type: 'Debit' | 'Credit' =
+      prevSigned > 0 ? 'Debit' : prevSigned < 0 ? 'Credit' : openType;
+    const head_current_balance = Math.abs(currSigned);
+    const head_current_balance_type: 'Debit' | 'Credit' =
+      currSigned > 0 ? 'Debit' : currSigned < 0 ? 'Credit' : head_previous_balance_type;
+
+    return {
+      ...v,
+      payment_mode_label,
+      head_previous_balance,
+      head_previous_balance_type,
+      head_current_balance,
+      head_current_balance_type,
+    };
+  } catch {
+    return v;
+  }
 }
 
 /**
@@ -557,7 +662,8 @@ cashBookRouter.get('/vouchers', authenticateToken, (req: Request, res: Response)
     const offset = (Math.max(1, Number(page)) - 1) * Number(pageSize);
     params.push(Number(pageSize), offset);
 
-    const rows = db.prepare(sql).all(...params);
+    const rawRows = db.prepare(sql).all(...params) as Array<Record<string, any>>;
+    const rows = rawRows.map((r) => enrichVoucherWithHeadBalances(db, r) || r);
 
     return res.json({
       success: true,
@@ -612,7 +718,7 @@ cashBookRouter.get('/vouchers/:id', authenticateToken, (req: Request, res: Respo
 
     return res.json({
       success: true,
-      voucher,
+      voucher: enrichVoucherWithHeadBalances(db, voucher),
       journalLines,
     });
   } catch (error: unknown) {
@@ -821,9 +927,10 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
       };
     })();
 
-    const createdRecord = db
+    const rawCreatedRecord = db
       .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
-      .get(result.id);
+      .get(result.id) as Record<string, any> | undefined;
+    const createdRecord = enrichVoucherWithHeadBalances(db, rawCreatedRecord) || rawCreatedRecord;
 
     // Record persistent audit log
     recordCashBookAudit({
@@ -1017,7 +1124,8 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
       touchedAccounts.forEach((accId) => recalculateAccountBalance(accId));
     })();
 
-    const updated = db.prepare('SELECT * FROM cash_book_vouchers WHERE id = ?').get(id);
+    const rawUpdated = db.prepare('SELECT * FROM cash_book_vouchers WHERE id = ?').get(id) as Record<string, any> | undefined;
+    const updated = enrichVoucherWithHeadBalances(db, rawUpdated) || rawUpdated;
 
     // Record audit log for edit
     recordCashBookAudit({

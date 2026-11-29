@@ -25,6 +25,7 @@ export interface FastSearchItem {
   item_code: string;
   company_name: string;
   item_name: string;
+  item_name_urdu?: string | null;
   generic_name: string;
   category: string;
   packing: string;
@@ -88,6 +89,7 @@ export interface DatasheetRow {
   barcode?: string;
   company_name: string;
   item_name: string;
+  item_name_urdu?: string | null;
   packing: string;
   strips_per_box: number;
   units_per_strip: number;

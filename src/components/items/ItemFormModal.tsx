@@ -14,6 +14,7 @@ import {
 } from '../../utils/itemPricing';
 import { resolveItemTaxConfig } from '../../utils/taxCalculation';
 import { ITEM_CATEGORIES, classifyItemCategory } from '../../utils/itemCategory';
+import { convertEnglishItemNameToUrdu } from '../../utils/urduTransliteration';
 
 interface ItemFormModalProps {
   isOpen: boolean;
@@ -41,6 +42,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     item_code: '',
     company_name: '',
     item_name: '',
+    item_name_urdu: '',
     generic_name: '',
     category: 'Other',
     packing: '10x10',
@@ -82,6 +84,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
   const [saving, setSaving] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [loadedNotice, setLoadedNotice] = useState<string | null>(null);
+  const [urduManuallyEdited, setUrduManuallyEdited] = useState<boolean>(false);
+  const [englishChangedAfterManualUrdu, setEnglishChangedAfterManualUrdu] = useState<boolean>(false);
 
   const hydrateFormFromItem = useCallback((source: Item) => {
     const savedLoose =
@@ -108,10 +112,13 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
       tax_value: source.tax_value,
       tax_percent: source.tax_percent,
     });
+    const existingSavedUrdu = String(source.item_name_urdu || '').trim();
+    const resolvedUrdu = existingSavedUrdu || convertEnglishItemNameToUrdu(source.item_name || '');
     setFormData({
       item_code: source.item_code,
       company_name: source.company_name,
       item_name: source.item_name,
+      item_name_urdu: resolvedUrdu,
       generic_name: source.generic_name || '',
       category: classifyItemCategory(source.item_name),
       packing: source.packing,
@@ -156,6 +163,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     setWholesaleTouched(true);
     setRetailTouched(true);
     setLooseRateTouched(true);
+    setUrduManuallyEdited(Boolean(existingSavedUrdu));
+    setEnglishChangedAfterManualUrdu(false);
     setCodeError(null);
     setLoadingAutoCode(false);
     setFormError(null);
@@ -169,6 +178,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     setWholesaleTouched(false);
     setRetailTouched(false);
     setLooseRateTouched(false);
+    setUrduManuallyEdited(false);
+    setEnglishChangedAfterManualUrdu(false);
     setCodeError(null);
     setFormError(null);
     setLoadingAutoCode(true);
@@ -201,6 +212,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
       setWholesaleTouched(false);
       setRetailTouched(false);
       setLooseRateTouched(false);
+      setUrduManuallyEdited(false);
+      setEnglishChangedAfterManualUrdu(false);
       setCodeError(null);
       setLoadingAutoCode(true);
       api
@@ -541,11 +554,11 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                 />
               </div>
 
-              {/* Item Name (Searchable Dropdown — loads existing item to edit/update and prevents duplicates) */}
+              {/* Item Name (English) — Searchable Dropdown loads existing item to edit/update and prevents duplicates */}
               <div className="space-y-1 sm:col-span-2">
                 <label className="flex items-center justify-between text-xs font-semibold text-slate-700">
                   <span>
-                    Item Name (Brand) <span className="text-rose-500">*</span>
+                    Item Name (English) <span className="text-rose-500">*</span>
                   </span>
                   {isEditing && (
                     <span className="text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
@@ -557,16 +570,99 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   value={formData.item_name}
                   required
                   selectedExistingItemId={activeEditingItem?.id ?? null}
-                  onChange={(name) =>
-                    setFormData((prev) => ({
-                      ...prev,
-                      item_name: name,
-                      category: classifyItemCategory(name),
-                    }))
-                  }
+                  onChange={(name) => {
+                    setFormData((prev) => {
+                      const nextAutoUrdu = !urduManuallyEdited
+                        ? convertEnglishItemNameToUrdu(name)
+                        : prev.item_name_urdu || '';
+                      return {
+                        ...prev,
+                        item_name: name,
+                        item_name_urdu: nextAutoUrdu,
+                        category: classifyItemCategory(name),
+                      };
+                    });
+                    if (urduManuallyEdited) {
+                      setEnglishChangedAfterManualUrdu(true);
+                    }
+                  }}
                   onSelectExistingItem={handleSelectExistingItemFromDropdown}
                   placeholder="Click to search existing items or type new item name..."
                 />
+              </div>
+
+              {/* Item Name (Urdu) — Auto-converted from English with manual edit protection & regenerate option */}
+              <div className="space-y-1 sm:col-span-2">
+                <label className="flex items-center justify-between text-xs font-semibold text-slate-700">
+                  <span className="flex items-center gap-1.5">
+                    <span>Item Name (Urdu)</span>
+                    <span
+                      dir="rtl"
+                      style={{ fontFamily: "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', Tahoma, sans-serif" }}
+                      className="text-emerald-800 font-bold"
+                    >
+                      (دوا کا نام اردو میں)
+                    </span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                        urduManuallyEdited
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      }`}
+                    >
+                      {urduManuallyEdited ? 'Manual / Saved Urdu' : 'Auto Urdu'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!formData.item_name.trim()}
+                      onClick={() => {
+                        const regenerated = convertEnglishItemNameToUrdu(formData.item_name);
+                        setFormData((prev) => ({
+                          ...prev,
+                          item_name_urdu: regenerated,
+                        }));
+                        setUrduManuallyEdited(false);
+                        setEnglishChangedAfterManualUrdu(false);
+                      }}
+                      title="Regenerate Urdu name from English Item Name"
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold flex items-center gap-1 border transition-colors cursor-pointer disabled:opacity-40 ${
+                        englishChangedAfterManualUrdu
+                          ? 'bg-emerald-600 text-white border-emerald-700 hover:bg-emerald-700 shadow-2xs'
+                          : 'bg-white text-emerald-800 border-emerald-300 hover:bg-emerald-50'
+                      }`}
+                    >
+                      <RotateCcw className="w-2.5 h-2.5" />
+                      <span>Regenerate Urdu (اردو دوبارہ بنائیں)</span>
+                    </button>
+                  </div>
+                </label>
+                <input
+                  type="text"
+                  dir="rtl"
+                  lang="ur"
+                  value={formData.item_name_urdu || ''}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setFormData((prev) => ({ ...prev, item_name_urdu: val }));
+                    setUrduManuallyEdited(val.trim().length > 0);
+                    if (!val.trim()) {
+                      setEnglishChangedAfterManualUrdu(false);
+                    }
+                  }}
+                  placeholder="اردو میں دوا کا نام خودکار آئے گا یا یہاں ٹائپ کریں..."
+                  style={{
+                    fontFamily: "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', Tahoma, sans-serif",
+                    lineHeight: '1.9',
+                  }}
+                  className="w-full px-3 py-1.5 text-sm font-bold text-right rounded-lg border border-emerald-300 bg-emerald-50/40 focus:bg-white text-slate-950 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+                {englishChangedAfterManualUrdu && (
+                  <p className="text-[10px] text-amber-700 font-medium">
+                    English name was changed. Your saved/edited Urdu name was preserved — click &ldquo;Regenerate Urdu&rdquo; if you want to update it automatically.
+                  </p>
+                )}
               </div>
 
               {/* Generic Name */}

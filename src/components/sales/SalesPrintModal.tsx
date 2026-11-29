@@ -34,6 +34,7 @@ import { usePreviewZoom, PreviewZoomToolbar } from '../common/PreviewZoomControl
 import { formatItemNameWithRemarks } from '../../utils/itemDisplay';
 import { formatAppDate, formatPKT24Time } from '../../utils/formatters';
 import { resolveLineSequentialDiscounts } from '../../utils/taxCalculation';
+import { UrduSalesInvoicePrintModal } from './UrduSalesInvoicePrintModal';
 
 interface SalesPrintModalProps {
   isOpen?: boolean;
@@ -99,6 +100,7 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
   const [savingDefaults, setSavingDefaults] = useState<boolean>(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [moreOptions, setMoreOptions] = useState<any>(null);
+  const [showUrduPreview, setShowUrduPreview] = useState<boolean>(false);
 
   useEffect(() => {
     setFetchedDoc(null);
@@ -542,16 +544,36 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
               <span>Save to PDF</span>
             </button>
 
-            {/* Direct Print Button */}
+            {/* Direct Print Button (English Invoice) */}
             <button
               type="button"
               onClick={handlePrintNow}
-              title={`Print / Save PDF (${pdfDocumentTitle})`}
+              title={`Print English Invoice / Save PDF (${pdfDocumentTitle})`}
               className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" />
               <span>Print ({copies} {copies === 1 ? 'Copy' : 'Copies'})</span>
             </button>
+
+            {/* Separate Complete Urdu Invoice Print Button */}
+            {!isReturn && (
+              <button
+                type="button"
+                onClick={() => setShowUrduPreview(true)}
+                title="اردو بل پرنٹ کریں (Print Complete Urdu Invoice)"
+                className="px-3.5 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-600 border border-teal-500/70 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span
+                  style={{
+                    fontFamily:
+                      "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Jameel Noori Nastaleeq', serif",
+                  }}
+                >
+                  اردو بل پرنٹ کریں
+                </span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -1776,6 +1798,14 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
           </div>
         </div>
       </div>
+
+      {showUrduPreview && !isReturn && (
+        <UrduSalesInvoicePrintModal
+          invoice={docRecord}
+          initialFormat={format === '80mm' ? '80mm' : 'a4'}
+          onClose={() => setShowUrduPreview(false)}
+        />
+      )}
     </div>
   );
 };

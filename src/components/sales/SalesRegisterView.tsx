@@ -5,6 +5,7 @@ import { formatPKR, formatAppDate, getPakistanDateISO } from '../../utils/format
 import { resolveLineSequentialDiscounts } from '../../utils/taxCalculation';
 import { exportSalesInvoicesToExcel } from '../../utils/invoiceExcelExport';
 import { SalesPrintModal } from './SalesPrintModal';
+import { UrduSalesInvoicePrintModal } from './UrduSalesInvoicePrintModal';
 import { CustomExcelExportModal } from '../common/CustomExcelExportModal';
 import { SalesInvoiceExcelImportModal } from './SalesInvoiceExcelImportModal';
 import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
@@ -57,6 +58,7 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
   const [viewInvoice, setViewInvoice] = useState<SalesInvoiceRecord | null>(null);
   const [printInvoice, setPrintInvoice] = useState<SalesInvoiceRecord | null>(null);
   const [printFormat, setPrintFormat] = useState<'a4' | '80mm' | '58mm'>('a4');
+  const [urduPrintInvoice, setUrduPrintInvoice] = useState<SalesInvoiceRecord | null>(null);
 
   const fetchRegister = useCallback(async () => {
     try {
@@ -118,6 +120,19 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
     const inv = res?.data || res?.invoice || res?.sale || res;
     setPrintFormat(fmt);
     setPrintInvoice(
+      inv
+        ? {
+            ...inv,
+            items: (Array.isArray(inv.items) && inv.items.length > 0 ? inv.items : res?.items) || [],
+          }
+        : inv
+    );
+  };
+
+  const handleOpenUrduPrint = async (id: number) => {
+    const res: any = await api.getSaleDetails(id);
+    const inv = res?.data || res?.invoice || res?.sale || res;
+    setUrduPrintInvoice(
       inv
         ? {
             ...inv,
@@ -545,6 +560,22 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
                             >
                               58mm
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenUrduPrint(inv.id)}
+                              className="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                              title="اردو بل پرنٹ کریں (Print Complete Urdu Invoice)"
+                            >
+                              <Printer className="w-3 h-3" />
+                              <span
+                                style={{
+                                  fontFamily:
+                                    "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Jameel Noori Nastaleeq', serif",
+                                }}
+                              >
+                                اردو بل پرنٹ کریں
+                              </span>
+                            </button>
                             <WhatsAppSendButton
                               compact
                               label="WA"
@@ -769,6 +800,14 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
           invoice={printInvoice}
           initialFormat={printFormat}
           onClose={() => setPrintInvoice(null)}
+        />
+      )}
+
+      {urduPrintInvoice && (
+        <UrduSalesInvoicePrintModal
+          invoice={urduPrintInvoice}
+          initialFormat="a4"
+          onClose={() => setUrduPrintInvoice(null)}
         />
       )}
 

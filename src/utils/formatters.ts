@@ -472,3 +472,97 @@ export function formatBytes(bytes: number, decimals: number = 2): string {
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
 }
+
+/**
+ * Converts a numeric PKR amount into English accounting words (South Asian Crore/Lakh/Thousand system).
+ * Example: 12500 -> "Rupees Twelve Thousand Five Hundred Only"
+ */
+export function formatAmountInWordsPKR(amount: number | null | undefined): string {
+  const raw = Number(amount || 0);
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return 'Rupees Zero Only';
+  }
+
+  const ones = [
+    '',
+    'One',
+    'Two',
+    'Three',
+    'Four',
+    'Five',
+    'Six',
+    'Seven',
+    'Eight',
+    'Nine',
+    'Ten',
+    'Eleven',
+    'Twelve',
+    'Thirteen',
+    'Fourteen',
+    'Fifteen',
+    'Sixteen',
+    'Seventeen',
+    'Eighteen',
+    'Nineteen',
+  ];
+
+  const tens = [
+    '',
+    '',
+    'Twenty',
+    'Thirty',
+    'Forty',
+    'Fifty',
+    'Sixty',
+    'Seventy',
+    'Eighty',
+    'Ninety',
+  ];
+
+  const belowThousand = (n: number): string => {
+    const parts: string[] = [];
+    if (n >= 100) {
+      parts.push(`${ones[Math.floor(n / 100)]} Hundred`);
+      n %= 100;
+    }
+    if (n >= 20) {
+      const t = tens[Math.floor(n / 10)];
+      const u = ones[n % 10];
+      parts.push(u ? `${t}-${u}` : t);
+    } else if (n > 0) {
+      parts.push(ones[n]);
+    }
+    return parts.join(' ');
+  };
+
+  const rounded = Math.round(Math.abs(raw) * 100) / 100;
+  let integerPart = Math.floor(rounded);
+  const paisaPart = Math.round((rounded - integerPart) * 100);
+
+  const chunks: string[] = [];
+  if (integerPart >= 10000000) {
+    const crores = Math.floor(integerPart / 10000000);
+    chunks.push(`${belowThousand(crores)} Crore`);
+    integerPart %= 10000000;
+  }
+  if (integerPart >= 100000) {
+    const lakhs = Math.floor(integerPart / 100000);
+    chunks.push(`${belowThousand(lakhs)} Lakh`);
+    integerPart %= 100000;
+  }
+  if (integerPart >= 1000) {
+    const thousands = Math.floor(integerPart / 1000);
+    chunks.push(`${belowThousand(thousands)} Thousand`);
+    integerPart %= 1000;
+  }
+  if (integerPart > 0) {
+    chunks.push(belowThousand(integerPart));
+  }
+
+  const mainWords = chunks.length > 0 ? chunks.join(' ') : 'Zero';
+  if (paisaPart > 0) {
+    return `Rupees ${mainWords} and ${belowThousand(paisaPart)} Paisas Only`;
+  }
+  return `Rupees ${mainWords} Only`;
+}
+
