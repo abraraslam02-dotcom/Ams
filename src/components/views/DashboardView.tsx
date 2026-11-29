@@ -368,12 +368,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onSelectTab }) => 
               <h2 className="text-sm font-bold text-slate-900 tracking-tight">
                 ABRAR MEDICAL STORE DAULATOUR 
               </h2>
-              <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md">
-                Live Production Data
-              </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Showing verified double-entry accounting, actual COGS profit, and batch inventory metrics from{' '}
+              Showing from{' '}
               <span className="font-mono font-semibold text-slate-700">{startDate}</span> to{' '}
               <span className="font-mono font-semibold text-slate-700">{endDate}</span>
             </p>
