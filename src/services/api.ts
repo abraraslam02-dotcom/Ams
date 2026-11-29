@@ -316,6 +316,21 @@ export async function authFetch(url: string, init?: RequestInit): Promise<Respon
     throw err;
   }
 
+  try {
+    const serverResetEpoch = String(res.headers.get('x-ams-reset-epoch') || '').trim();
+    if (serverResetEpoch && typeof window !== 'undefined') {
+      const localLsEpoch = String(window.localStorage.getItem('ams_db_reset_epoch') || '').trim();
+      const localIdbEpoch = String((await offlineStorage.getMeta('db_reset_epoch')) || '').trim();
+      if (localLsEpoch !== serverResetEpoch || localIdbEpoch !== serverResetEpoch) {
+        window.localStorage.setItem('ams_db_reset_epoch', serverResetEpoch);
+        await offlineStorage.purgeBusinessDataForReset(serverResetEpoch);
+        await offlineSyncManager.refreshPendingCount().catch(() => 0);
+      }
+    }
+  } catch {
+    // ignore reset epoch check warning
+  }
+
   const isOfflineModeCached = (() => {
     try {
       return typeof window !== 'undefined' && window.localStorage.getItem('ams_system_operating_mode') === 'OFFLINE';
@@ -6982,18 +6997,27 @@ export const api = {
   },
 
   /**
-   * Customer + Item Sales Price History (Sorted Invoice Date DESC, Invoice Number DESC)
+   * Customer + Item Sales Price & Loose Rate History (Sorted Invoice Date DESC, Transaction ID DESC, Invoice Number DESC)
    */
   async getSalesPriceHistory(
-    itemId: number,
-    customerId?: number | null
+    itemId: number | string,
+    customerId?: number | null,
+    itemCode?: string,
+    excludeSaleId?: number | null
   ): Promise<SalesPriceHistoryResponse> {
     const query = new URLSearchParams();
-    if (customerId && customerId > 0) {
+    if (customerId !== undefined && customerId !== null && Number(customerId) >= 0) {
       query.append('customerId', String(customerId));
     }
+    if (itemCode && String(itemCode).trim()) {
+      query.append('itemCode', String(itemCode).trim());
+    }
+    if (excludeSaleId && Number(excludeSaleId) > 0) {
+      query.append('excludeSaleId', String(excludeSaleId));
+    }
+    const pathParam = encodeURIComponent(String(itemId || itemCode || 0));
     try {
-      const res = await authFetch(`/api/sales/price-history/${itemId}?${query.toString()}`);
+      const res = await authFetch(`/api/sales/price-history/${pathParam}?${query.toString()}`);
       const data = await res.json();
       if (res.ok && data.success) {
         return data;
@@ -7007,29 +7031,63 @@ export const api = {
       offlineStorage.getAll<any>('items').catch(() => []),
       offlineStorage.getAll<any>('accounts').catch(() => []),
     ]);
-    const item = allItems.find((it) => Number(it.id) === Number(itemId));
-    const customer = customerId
-      ? allAccounts.find((a) => Number(a.id) === Number(customerId))
-      : null;
+    const numericItemId = Number(itemId || 0);
+    const cleanCode = String(itemCode || (!numericItemId ? itemId : '') || '').trim();
+    const cleanCodeLower = cleanCode.toLowerCase();
+
+    const item =
+      (numericItemId > 0 ? allItems.find((it) => Number(it.id) === numericItemId) : undefined) ||
+      (cleanCodeLower
+        ? allItems.find((it) => String(it.item_code || '').trim().toLowerCase() === cleanCodeLower)
+        : undefined);
+    const resolvedItemId = Number(item?.id || numericItemId || 0);
+    const canonicalCode = String(item?.item_code || cleanCode || '').trim();
+    const canonicalCodeLower = canonicalCode.toLowerCase();
+
+    const walkInCustomer = allAccounts.find((a) => String(a.account_code || '').trim() === 'CUS-1001');
+    const effectiveCustomerId =
+      customerId && Number(customerId) > 0
+        ? Number(customerId)
+        : Number(walkInCustomer?.id || 0);
+    const customer = effectiveCustomerId
+      ? allAccounts.find((a) => Number(a.id) === effectiveCustomerId)
+      : walkInCustomer || null;
 
     const records: SalesPriceHistoryEntry[] = [];
-    if (customerId && customerId > 0) {
+    if (effectiveCustomerId > 0) {
       for (const s of allSales) {
-        if (String(s.status || 'completed').toLowerCase() !== 'completed') continue;
-        if (Number(s.customer_account_id) !== Number(customerId)) continue;
+        const saleStatus = String(s.status || 'completed').trim().toLowerCase();
+        if (saleStatus !== 'completed' && saleStatus !== 'posted') continue;
+        const sId = Number(s.server_id || s.id || 0);
+        if (excludeSaleId && Number(excludeSaleId) > 0 && sId === Number(excludeSaleId)) continue;
+        if (Number(s.customer_account_id || walkInCustomer?.id || 0) !== effectiveCustomerId) continue;
         const lines = Array.isArray(s.items) ? s.items : Array.isArray(s.lines) ? s.lines : [];
         lines.forEach((ln: any, idx: number) => {
-          if (Number(ln.item_id) !== Number(itemId)) return;
+          const lnItemId = Number(ln.item_id || 0);
+          const lnCode = String(ln.item_code || '').trim().toLowerCase();
+          const codeMatches =
+            Boolean(lnCode) &&
+            (lnCode === canonicalCodeLower || (Boolean(cleanCodeLower) && lnCode === cleanCodeLower));
+          const idMatches = resolvedItemId > 0 && lnItemId === resolvedItemId;
+          if (!codeMatches && !idMatches) return;
+          const unitPrice = round2Local(Number(ln.unit_price || 0));
+          const upp = Math.max(1, Number(ln.units_per_pack || item?.units_per_pack || 1));
+          const looseRate =
+            Number(ln.loose_rate || 0) > 0
+              ? round2Local(Number(ln.loose_rate))
+              : round2Local(unitPrice / upp);
           records.push({
             sale_item_id: Number(ln.id || idx + 1),
-            sale_id: Number(s.server_id || s.id || 0),
+            sale_id: sId,
             invoice_date: String(s.invoice_date || ''),
             invoice_number: String(s.invoice_number || ''),
+            item_code: String(ln.item_code || canonicalCode || ''),
             item_name: String(ln.item_name || item?.item_name || ''),
             quantity: round2Local(Number(ln.quantity || 0)),
             loose_quantity: round2Local(Number(ln.loose_quantity || 0)),
-            unit_price: round2Local(Number(ln.unit_price || 0)),
-            ...resolveLineSequentialDiscounts(ln, Number(ln.unit_price || 0)),
+            unit_price: unitPrice,
+            loose_rate: looseRate,
+            ...resolveLineSequentialDiscounts(ln, unitPrice),
             discount_amount: round2Local(Number(ln.discount_amount || 0)),
             line_total: round2Local(Number(ln.line_total || 0)),
           });
@@ -7038,23 +7096,25 @@ export const api = {
       records.sort((a, b) => {
         const dCmp = String(b.invoice_date || '').localeCompare(String(a.invoice_date || ''));
         if (dCmp !== 0) return dCmp;
+        const idCmp = Number(b.sale_id || 0) - Number(a.sale_id || 0);
+        if (idCmp !== 0) return idCmp;
         const invCmp = String(b.invoice_number || '').localeCompare(
           String(a.invoice_number || ''),
           undefined,
           { numeric: true }
         );
         if (invCmp !== 0) return invCmp;
-        return Number(b.sale_id || 0) - Number(a.sale_id || 0);
+        return Number(b.sale_item_id || 0) - Number(a.sale_item_id || 0);
       });
     }
 
     return {
       success: true,
       offline: true,
-      itemId,
-      customerId: customerId && customerId > 0 ? customerId : null,
+      itemId: resolvedItemId,
+      customerId: effectiveCustomerId > 0 ? effectiveCustomerId : null,
       customerName: String(customer?.account_name || 'Walk-in Cash Customer'),
-      itemCode: String(item?.item_code || ''),
+      itemCode: canonicalCode,
       itemName: String(item?.item_name || ''),
       records,
     };

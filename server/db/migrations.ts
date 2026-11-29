@@ -1540,13 +1540,13 @@ export function runMigrations(): MigrationResult {
     ensureCoaAccount('CUS-1001', 'Walk-in Cash Customer', 'PARTY ACCOUNTS', 'Customer', 'Debit', 0, 'Default counter retail walk-in customer account');
 
     // 2. Financial Accounts
-    ensureCoaAccount('FIN-1010', 'Cash in Hand (Main Counter Drawer)', 'FINANCIAL ACCOUNTS', 'Cash in Hand', 'Debit', 250000.0, 'Primary store cash drawer account');
+    ensureCoaAccount('FIN-1010', 'Cash in Hand (Main Counter Drawer)', 'FINANCIAL ACCOUNTS', 'Cash in Hand', 'Debit', 0.0, 'Primary store cash drawer account');
     ensureCoaAccount('FIN-1020', 'Bank Accounts Control', 'FINANCIAL ACCOUNTS', 'Bank', 'Debit', 0, 'Parent head for all bank accounts');
-    ensureCoaAccount('FIN-1021', 'Meezan Bank - Main Business Account', 'FINANCIAL ACCOUNTS', 'Bank', 'Debit', 500000.0, 'Primary operating bank account');
+    ensureCoaAccount('FIN-1021', 'Meezan Bank - Main Business Account', 'FINANCIAL ACCOUNTS', 'Bank', 'Debit', 0.0, 'Primary operating bank account');
     ensureCoaAccount('FIN-1030', 'Store Fixed Assets & Furniture', 'FINANCIAL ACCOUNTS', 'Assets', 'Debit', 0, 'Refrigerators, racks, computer hardware & fixtures');
     ensureCoaAccount('FIN-2010', 'Accrued Store Liabilities & Taxes', 'FINANCIAL ACCOUNTS', 'Liabilities', 'Credit', 0, 'Short-term store liabilities and payables');
     ensureCoaAccount('FIN-2020', 'Business Loans & Financing', 'FINANCIAL ACCOUNTS', 'Loans', 'Credit', 0, 'Long-term and short-term loan accounts');
-    ensureCoaAccount('FIN-3010', 'Owner Capital Account (Abrar Medical Store)', 'FINANCIAL ACCOUNTS', 'Capital', 'Credit', 750000.0, 'Owner equity and capital investment');
+    ensureCoaAccount('FIN-3010', 'Owner Capital Account (Abrar Medical Store)', 'FINANCIAL ACCOUNTS', 'Capital', 'Credit', 0.0, 'Owner equity and capital investment');
     ensureCoaAccount('FIN-3020', 'Owner Drawings Account', 'FINANCIAL ACCOUNTS', 'Drawings', 'Debit', 0, 'Owner personal withdrawals');
 
     // 3. Income, Expense & Dedicated Accounts
@@ -1575,23 +1575,6 @@ export function runMigrations(): MigrationResult {
     `).run();
 
     if (!existing15) {
-      // Restore original opening balances on core financial accounts if they were zeroed out during test resets
-      db.prepare(`
-        UPDATE accounts
-        SET opening_balance = 250000.0, opening_balance_type = 'Debit'
-        WHERE account_code = 'FIN-1010' AND opening_balance = 0
-      `).run();
-      db.prepare(`
-        UPDATE accounts
-        SET opening_balance = 500000.0, opening_balance_type = 'Debit'
-        WHERE account_code = 'FIN-1021' AND opening_balance = 0
-      `).run();
-      db.prepare(`
-        UPDATE accounts
-        SET opening_balance = 750000.0, opening_balance_type = 'Credit'
-        WHERE account_code = 'FIN-3010' AND opening_balance = 0
-      `).run();
-
       // Remove confirmed leftover verification/test journal entries & lines
       const orphanTestJes = db
         .prepare(`

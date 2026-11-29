@@ -16,6 +16,7 @@ import {
   SalesInvoiceType,
   SalesmanRecord,
   SalesPaymentMode,
+  SalesPriceHistoryEntry,
 } from '../../types/sales';
 import { formatPKR, formatAppDate, getPakistanDateISO } from '../../utils/formatters';
 import {
@@ -604,6 +605,25 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     rowIndex: 0,
     returnFocusId: '',
   });
+  const [ctrlRateHistoryDropdown, setCtrlRateHistoryDropdown] = useState<{
+    isOpen: boolean;
+    rowIndex: number;
+    field: 'unit_price' | 'loose_rate';
+    anchorId: string;
+    top: number;
+    left: number;
+    placeAbove: boolean;
+    loading: boolean;
+    error: string | null;
+    itemCode: string;
+    itemName: string;
+    customerName: string;
+    records: SalesPriceHistoryEntry[];
+    highlightIdx: number;
+  } | null>(null);
+  const ctrlRateHistoryDropdownRef = useRef<HTMLDivElement | null>(null);
+  const ctrlRateHistoryListRef = useRef<HTMLDivElement | null>(null);
+  const ctrlRateHistoryReqIdRef = useRef<number>(0);
   const [itemLogModalState, setItemLogModalState] = useState<{
     isOpen: boolean;
     itemId: number | null;
@@ -2430,6 +2450,556 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     const rowIdxToFill = targetIdx >= 0 ? targetIdx : rows.length;
     // Always populate row and automatically focus Qty
     populateRowWithItem(rowIdxToFill, item, true, chosenVariant || null);
+  };
+
+  const scrollCtrlRateHistoryRowIntoView = useCallback((idx: number) => {
+    window.setTimeout(() => {
+      const container = ctrlRateHistoryListRef.current;
+      if (!container) return;
+      const rowEl = container.querySelector(`[data-ctrl-rate-hist-idx="${idx}"]`) as HTMLElement | null;
+      rowEl?.scrollIntoView({ block: 'nearest' });
+    }, 0);
+  }, []);
+
+  const openCtrlRateHistoryDropdown = useCallback(
+    async (rowIdx: number, field: 'unit_price' | 'loose_rate', anchorId: string) => {
+      const targetRow = rows[rowIdx];
+      if (!targetRow || (!targetRow.item_id && !targetRow.item_code)) return;
+
+      const anchorEl = document.getElementById(anchorId);
+      const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
+      const dropdownWidth = 650;
+      const dropdownEstHeight = 250;
+      const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800;
+
+      let left = rect ? rect.left : Math.max(16, (viewportW - dropdownWidth) / 2);
+      if (left + dropdownWidth > viewportW - 12) {
+        left = Math.max(12, viewportW - dropdownWidth - 12);
+      }
+      const placeAbove = Boolean(
+        rect && rect.bottom + dropdownEstHeight > viewportH - 16 && rect.top > dropdownEstHeight
+      );
+      const top = rect ? (placeAbove ? Math.max(12, rect.top - 4) : rect.bottom + 3) : 180;
+
+      const effectiveCustId =
+        customerAccountId > 0 ? customerAccountId : Number(selectedCustomer?.id || 0);
+      const effectiveCustName =
+        selectedCustomer?.account_name || customerSearchText || 'Walk-in Cash Customer';
+      const rowItemCode = String(targetRow.item_code || '').trim();
+      const rowItemName = String(targetRow.item_name || '').trim();
+
+      const reqId = ++ctrlRateHistoryReqIdRef.current;
+
+      const vKey = Number(targetRow.variant_id || 0);
+      const cachedKeyCode = rowItemCode ? `${rowItemCode.toLowerCase()}_${effectiveCustId}_${vKey}` : '';
+      const cachedKeyId = targetRow.item_id ? `${targetRow.item_id}_${effectiveCustId}_${vKey}` : '';
+      const cachedHist =
+        (cachedKeyCode && itemHistoryMap[cachedKeyCode]) ||
+        (cachedKeyId && itemHistoryMap[cachedKeyId]) ||
+        null;
+      const cachedRecords: SalesPriceHistoryEntry[] = Array.isArray(cachedHist?.customerSalesHistory)
+        ? cachedHist!.customerSalesHistory
+            .filter((s) => !editingSaleId || Number(s.sale_id) !== Number(editingSaleId))
+            .map((s) => {
+              const seq = resolveLineSequentialDiscounts(s, Number(s.unit_price || 0));
+              const upp = Math.max(1, Number(targetRow.units_per_pack || 1));
+              return {
+                sale_item_id: Number(s.sale_item_id || 0),
+                sale_id: Number(s.sale_id || 0),
+                invoice_date: String(s.invoice_date || ''),
+                invoice_number: String(s.invoice_number || ''),
+                item_code: String(s.item_code || rowItemCode),
+                item_name: String(s.item_name || rowItemName),
+                quantity: Number(s.quantity || 0),
+                loose_quantity: Number(s.loose_quantity || 0),
+                unit_price: round2(Number(s.unit_price || 0)),
+                loose_rate:
+                  Number(s.loose_rate || 0) > 0
+                    ? round2(Number(s.loose_rate))
+                    : round2(Number(s.unit_price || 0) / upp),
+                discount_1_percent: seq.discount_1_percent,
+                discount_2_percent: seq.discount_2_percent,
+                net_rate: seq.net_rate,
+                discount_percent: Number(s.discount_percent || 0),
+                discount_amount: Number(s.discount_amount || 0),
+                line_total: Number(s.line_total || 0),
+              };
+            })
+        : [];
+
+      setCtrlRateHistoryDropdown({
+        isOpen: true,
+        rowIndex: rowIdx,
+        field,
+        anchorId,
+        top,
+        left,
+        placeAbove,
+        loading: true,
+        error: null,
+        itemCode: rowItemCode,
+        itemName: rowItemName,
+        customerName: effectiveCustName,
+        records: cachedRecords,
+        highlightIdx: 0,
+      });
+
+      try {
+        const res = await api.getSalesPriceHistory(
+          targetRow.item_id || rowItemCode,
+          effectiveCustId,
+          rowItemCode,
+          editingSaleId
+        );
+        if (ctrlRateHistoryReqIdRef.current !== reqId) return;
+        const list = Array.isArray(res.records) ? [...res.records] : [];
+        list.sort((a, b) => {
+          const dCmp = String(b.invoice_date || '').localeCompare(String(a.invoice_date || ''));
+          if (dCmp !== 0) return dCmp;
+          const idCmp = Number(b.sale_id || 0) - Number(a.sale_id || 0);
+          if (idCmp !== 0) return idCmp;
+          const invCmp = String(b.invoice_number || '').localeCompare(
+            String(a.invoice_number || ''),
+            undefined,
+            { numeric: true }
+          );
+          if (invCmp !== 0) return invCmp;
+          return Number(b.sale_item_id || 0) - Number(a.sale_item_id || 0);
+        });
+        setCtrlRateHistoryDropdown((prev) =>
+          prev && prev.isOpen
+            ? {
+                ...prev,
+                loading: false,
+                error: null,
+                itemCode: res.itemCode || rowItemCode,
+                itemName: res.itemName || rowItemName,
+                customerName: res.customerName || effectiveCustName,
+                records: list,
+                highlightIdx: 0,
+              }
+            : prev
+        );
+      } catch (err: unknown) {
+        if (ctrlRateHistoryReqIdRef.current !== reqId) return;
+        setCtrlRateHistoryDropdown((prev) =>
+          prev && prev.isOpen
+            ? {
+                ...prev,
+                loading: false,
+                error:
+                  prev.records.length > 0
+                    ? null
+                    : err instanceof Error
+                      ? err.message
+                      : 'Failed to load historical records.',
+              }
+            : prev
+        );
+      }
+    },
+    [rows, customerAccountId, selectedCustomer, customerSearchText, itemHistoryMap, editingSaleId]
+  );
+
+  // Apply selected historical Price or Loose Rate ONLY (leaving Discount1, Qty, and all other fields untouched)
+  const applyCtrlRateHistorySelection = useCallback(
+    (entry: SalesPriceHistoryEntry, overrideState?: typeof ctrlRateHistoryDropdown) => {
+      const activeDropdown = overrideState || ctrlRateHistoryDropdown;
+      if (!activeDropdown) return;
+      const { rowIndex: targetIdx, field: targetField, anchorId } = activeDropdown;
+
+      setRows((prev) => {
+        const next = [...prev];
+        const current = next[targetIdx];
+        if (!current) return prev;
+
+        if (targetField === 'unit_price') {
+          const selectedPrice = round2(Math.max(0, Number(entry.unit_price || 0)));
+          next[targetIdx] = recalcRow({
+            ...current,
+            unit_price: selectedPrice,
+            loose_rate: current.loose_rate,
+            isLooseRateManuallyEdited: true,
+            isRateManuallyEdited: true,
+            rateSuggestionSource: 'customer_last_sale',
+          });
+        } else {
+          const upp = Math.max(1, Number(current.units_per_pack || 1));
+          const selectedLooseRate =
+            Number(entry.loose_rate || 0) > 0
+              ? round2(Math.max(0, Number(entry.loose_rate)))
+              : round2(Math.max(0, Number(entry.unit_price || 0) / upp));
+          next[targetIdx] = recalcRow({
+            ...current,
+            loose_rate: selectedLooseRate,
+            isLooseRateManuallyEdited: true,
+          });
+        }
+        return next;
+      });
+
+      ctrlPriceHistoryArmedRef.current = false;
+      setCtrlRateHistoryDropdown(null);
+
+      if (anchorId) {
+        window.setTimeout(() => {
+          const el = document.getElementById(anchorId) as HTMLInputElement | null;
+          el?.focus();
+          el?.select?.();
+        }, 15);
+      }
+    },
+    [ctrlRateHistoryDropdown]
+  );
+
+  useEffect(() => {
+    if (!ctrlRateHistoryDropdown?.isOpen) return;
+    const handleOutsideMouseDown = (ev: MouseEvent) => {
+      const target = ev.target as Node | null;
+      if (!target) return;
+      if (ctrlRateHistoryDropdownRef.current?.contains(target)) return;
+      const anchorEl = document.getElementById(ctrlRateHistoryDropdown.anchorId);
+      if (anchorEl && anchorEl.contains(target)) return;
+      ctrlPriceHistoryArmedRef.current = false;
+      setCtrlRateHistoryDropdown(null);
+    };
+    window.addEventListener('mousedown', handleOutsideMouseDown, true);
+    return () => window.removeEventListener('mousedown', handleOutsideMouseDown, true);
+  }, [ctrlRateHistoryDropdown?.isOpen, ctrlRateHistoryDropdown?.anchorId]);
+
+  const handleCtrlRateHistoryKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement | HTMLSelectElement>,
+    rowIdx: number,
+    field: string,
+    anchorId: string
+  ): boolean => {
+    if (field !== 'unit_price' && field !== 'loose_rate') return false;
+    const row = rows[rowIdx];
+    const rateField = field as 'unit_price' | 'loose_rate';
+    const isDropdownOpenForCell = Boolean(
+      ctrlRateHistoryDropdown?.isOpen &&
+        ctrlRateHistoryDropdown.rowIndex === rowIdx &&
+        ctrlRateHistoryDropdown.field === rateField
+    );
+
+    // If user held Ctrl and pressed another shortcut key (e.g. Ctrl+S, Ctrl+C), close dropdown and allow shortcut
+    if (ctrlPriceHistoryArmedRef.current && e.ctrlKey && e.key !== 'Control') {
+      ctrlPriceHistoryArmedRef.current = false;
+      setCtrlRateHistoryDropdown(null);
+      return false;
+    }
+
+    // Pressing CTRL inside Price (unit_price) or Loose Rate (loose_rate) opens the MS Access-style historical dropdown
+    if (
+      (row?.item_id || row?.item_code) &&
+      e.key === 'Control' &&
+      !e.repeat &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !e.metaKey
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      ctrlPriceHistoryArmedRef.current = true;
+      setSelectedRowIndex(rowIdx);
+      openCtrlRateHistoryDropdown(rowIdx, rateField, anchorId);
+      return true;
+    }
+
+    if (!isDropdownOpenForCell || !ctrlRateHistoryDropdown) {
+      return false;
+    }
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      ctrlPriceHistoryArmedRef.current = false;
+      setCtrlRateHistoryDropdown(null);
+      return true;
+    }
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      e.stopPropagation();
+      setCtrlRateHistoryDropdown((prev) => {
+        if (!prev || prev.records.length === 0) return prev;
+        const nextIdx = Math.min(prev.records.length - 1, prev.highlightIdx + 1);
+        scrollCtrlRateHistoryRowIntoView(nextIdx);
+        return { ...prev, highlightIdx: nextIdx };
+      });
+      return true;
+    }
+
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      setCtrlRateHistoryDropdown((prev) => {
+        if (!prev || prev.records.length === 0) return prev;
+        const nextIdx = Math.max(0, prev.highlightIdx - 1);
+        scrollCtrlRateHistoryRowIntoView(nextIdx);
+        return { ...prev, highlightIdx: nextIdx };
+      });
+      return true;
+    }
+
+    if (e.key === 'Home') {
+      e.preventDefault();
+      e.stopPropagation();
+      setCtrlRateHistoryDropdown((prev) => (prev ? { ...prev, highlightIdx: 0 } : prev));
+      scrollCtrlRateHistoryRowIntoView(0);
+      return true;
+    }
+
+    if (e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      setCtrlRateHistoryDropdown((prev) => {
+        if (!prev) return prev;
+        const lastIdx = Math.max(0, prev.records.length - 1);
+        scrollCtrlRateHistoryRowIntoView(lastIdx);
+        return { ...prev, highlightIdx: lastIdx };
+      });
+      return true;
+    }
+
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (ctrlRateHistoryDropdown.records.length > 0) {
+        const chosen =
+          ctrlRateHistoryDropdown.records[ctrlRateHistoryDropdown.highlightIdx] ||
+          ctrlRateHistoryDropdown.records[0];
+        if (chosen) {
+          applyCtrlRateHistorySelection(chosen, ctrlRateHistoryDropdown);
+        }
+      } else {
+        setCtrlRateHistoryDropdown(null);
+      }
+      return true;
+    }
+
+    if (
+      e.key === 'Tab' ||
+      e.key === 'Backspace' ||
+      e.key === 'Delete' ||
+      /^[0-9.\-]$/.test(e.key)
+    ) {
+      ctrlPriceHistoryArmedRef.current = false;
+      setCtrlRateHistoryDropdown(null);
+      return false;
+    }
+
+    return false;
+  };
+
+  // MS Access-Style Historical Price / Loose Rate ComboBox Dropdown (Triggered by CTRL in Price or Loose Rate)
+  const renderCtrlRateHistoryDropdown = () => {
+    if (!ctrlRateHistoryDropdown?.isOpen) return null;
+    const {
+      field,
+      top,
+      left,
+      placeAbove,
+      loading,
+      error,
+      itemCode,
+      itemName,
+      customerName,
+      records,
+      highlightIdx,
+    } = ctrlRateHistoryDropdown;
+    const isLooseMode = field === 'loose_rate';
+
+    return (
+      <div
+        ref={ctrlRateHistoryDropdownRef}
+        data-testid="ctrl-rate-history-dropdown"
+        data-rate-field={field}
+        onMouseDown={(e) => {
+          // Keep cursor focus inside the active Price or Loose Rate input
+          e.preventDefault();
+        }}
+        style={{
+          position: 'fixed',
+          top: placeAbove ? undefined : `${top}px`,
+          bottom: placeAbove ? `${Math.max(12, window.innerHeight - top)}px` : undefined,
+          left: `${left}px`,
+          width: '650px',
+          maxWidth: 'calc(100vw - 24px)',
+          zIndex: 140,
+        }}
+        className="bg-white text-slate-900 rounded border-2 border-slate-700 shadow-2xl overflow-hidden text-[11px] select-none"
+      >
+        {/* MS Access ComboBox Header Bar */}
+        <div className="bg-slate-800 text-white px-2.5 py-1 flex items-center justify-between gap-2 border-b border-slate-700">
+          <div className="flex items-center gap-1.5 min-w-0 truncate">
+            <span className="px-1.5 py-0 rounded bg-emerald-600 text-white font-mono font-bold text-[10px] uppercase shrink-0">
+              {isLooseMode ? 'Loose Rate History' : 'Price History'}
+            </span>
+            <span className="text-amber-300 font-bold truncate" title={customerName}>
+              {customerName}
+            </span>
+            <span className="text-slate-400">•</span>
+            <span className="font-mono font-bold text-emerald-300 shrink-0">
+              [{itemCode || 'ITEM'}]
+            </span>
+            <span className="font-semibold text-white truncate" title={itemName}>
+              {itemName}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="font-mono text-[10px] text-slate-300">
+              ↑/↓ • Enter Select • Esc
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                ctrlPriceHistoryArmedRef.current = false;
+                setCtrlRateHistoryDropdown(null);
+              }}
+              className="px-1.5 py-0 rounded bg-slate-700 hover:bg-rose-600 text-slate-200 hover:text-white font-bold text-[10px] cursor-pointer"
+              title="Close (Esc)"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+
+        {/* MS Access Datasheet Table Grid */}
+        <div ref={ctrlRateHistoryListRef} className="max-h-[210px] overflow-y-auto bg-white">
+          {loading && records.length === 0 ? (
+            <div className="py-6 px-3 text-center text-slate-600 font-semibold">
+              Loading historical {isLooseMode ? 'loose rates' : 'prices'} for {customerName}...
+            </div>
+          ) : error && records.length === 0 ? (
+            <div className="py-6 px-3 text-center text-rose-700 font-semibold">{error}</div>
+          ) : records.length === 0 ? (
+            <div className="py-6 px-3 text-center text-slate-600 font-semibold">
+              No historical sales records found for Customer &ldquo;{customerName}&rdquo; and Item [{itemCode}] {itemName}.
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse text-[11px] whitespace-nowrap">
+              <thead className="bg-slate-200 text-slate-800 sticky top-0 z-10 border-b border-slate-400 text-[10px] font-bold uppercase">
+                <tr>
+                  <th className="px-2 py-1 border-r border-slate-300">ItemCode</th>
+                  <th className="px-2 py-1 border-r border-slate-300">ItemName</th>
+                  <th className="px-2 py-1 border-r border-slate-300 text-right">Qty</th>
+                  <th className="px-2 py-1 border-r border-slate-300 text-right bg-emerald-100/80 text-emerald-950">
+                    {isLooseMode ? 'Loose Rate' : 'Price'}
+                  </th>
+                  <th className="px-2 py-1 border-r border-slate-300 text-right">Discount1</th>
+                  <th className="px-2 py-1">Date</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 font-mono">
+                {records.map((entry, idx) => {
+                  const isHighlighted = idx === highlightIdx;
+                  const isLatest = idx === 0;
+                  const seq = resolveLineSequentialDiscounts(entry, Number(entry.unit_price || 0));
+                  const disc1Val = Number(entry.discount_1_percent ?? seq.discount_1_percent ?? 0);
+                  const displayRate = isLooseMode
+                    ? Number(entry.loose_rate || 0)
+                    : Number(entry.unit_price || 0);
+                  const qtyNum = Number(entry.quantity || 0);
+                  const looseQtyNum = Number(entry.loose_quantity || 0);
+                  const qtyLabel = isLooseMode
+                    ? looseQtyNum > 0
+                      ? `${looseQtyNum}L${qtyNum > 0 ? ` (+${qtyNum}P)` : ''}`
+                      : `${qtyNum}`
+                    : qtyNum > 0 && looseQtyNum > 0
+                      ? `${qtyNum} (+${looseQtyNum}L)`
+                      : qtyNum === 0 && looseQtyNum > 0
+                        ? `0 (${looseQtyNum}L)`
+                        : `${qtyNum}`;
+
+                  return (
+                    <tr
+                      key={`${entry.sale_id}_${entry.sale_item_id}_${idx}`}
+                      data-ctrl-rate-hist-idx={idx}
+                      onMouseEnter={() =>
+                        setCtrlRateHistoryDropdown((prev) =>
+                          prev ? { ...prev, highlightIdx: idx } : prev
+                        )
+                      }
+                      onClick={() => applyCtrlRateHistorySelection(entry)}
+                      className={`cursor-pointer transition-colors h-[23px] ${
+                        isHighlighted
+                          ? 'bg-sky-700 text-white font-semibold'
+                          : idx % 2 === 0
+                            ? 'bg-white hover:bg-sky-100 text-slate-900'
+                            : 'bg-slate-50/80 hover:bg-sky-100 text-slate-900'
+                      }`}
+                    >
+                      <td
+                        className={`px-2 py-0.5 border-r border-slate-200 font-bold ${
+                          isHighlighted ? 'text-amber-200' : 'text-emerald-800'
+                        }`}
+                      >
+                        {entry.item_code || itemCode}
+                      </td>
+                      <td
+                        className={`px-2 py-0.5 border-r border-slate-200 font-sans truncate max-w-[185px] ${
+                          isHighlighted ? 'text-white' : 'text-slate-900'
+                        }`}
+                        title={entry.item_name || itemName}
+                      >
+                        {entry.item_name || itemName}
+                      </td>
+                      <td className="px-2 py-0.5 border-r border-slate-200 text-right">
+                        {qtyLabel}
+                      </td>
+                      <td
+                        className={`px-2 py-0.5 border-r border-slate-200 text-right font-black ${
+                          isHighlighted
+                            ? 'text-amber-200 bg-sky-800/80'
+                            : 'text-emerald-900 bg-emerald-50/60'
+                        }`}
+                      >
+                        {formatPKR(displayRate)}
+                      </td>
+                      <td
+                        className={`px-2 py-0.5 border-r border-slate-200 text-right ${
+                          isHighlighted ? 'text-rose-200' : 'text-rose-700'
+                        }`}
+                        title="Reference only — never applied automatically"
+                      >
+                        {disc1Val}%
+                      </td>
+                      <td className="px-2 py-0.5 flex items-center justify-between gap-1.5">
+                        <span>{formatAppDate(entry.invoice_date)}</span>
+                        {isLatest && (
+                          <span
+                            className={`px-1 py-0 rounded text-[9px] font-sans font-bold uppercase ${
+                              isHighlighted
+                                ? 'bg-amber-400 text-slate-950'
+                                : 'bg-amber-100 text-amber-900 border border-amber-300'
+                            }`}
+                          >
+                            Latest
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        {/* MS Access Dropdown Status Footer */}
+        <div className="bg-slate-100 border-t border-slate-300 px-2.5 py-1 flex items-center justify-between text-[10px] text-slate-700">
+          <span>
+            Showing <strong>{records.length}</strong> saved{' '}
+            {records.length === 1 ? 'record' : 'records'} (Newest First)
+          </span>
+          <span className="font-semibold text-emerald-800">
+            Populates ONLY {isLooseMode ? 'Loose Rate' : 'Price'} (Discount1 &amp; Qty unchanged)
+          </span>
+        </div>
+      </div>
+    );
   };
 
   // Reusable Excel-Style Item Search Combobox Table (11 Required Fields in Exact Order)
@@ -4432,33 +5002,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
     const curIdx = posOrder.indexOf(fieldName);
 
-    if (ctrlPriceHistoryArmedRef.current && e.ctrlKey && e.key !== 'Control') {
-      ctrlPriceHistoryArmedRef.current = false;
-      setShowCompactHistoryPopup(false);
-    }
-
-    // Ctrl while Sale Price field is focused -> Open Customer+Item History once per key press
+    // Ctrl in Price (unit_price) or Loose Rate (loose_rate) -> MS Access Historical Price/Loose Rate Dropdown
     if (
-      fieldName === 'unit_price' &&
-      row?.item_id &&
-      e.key === 'Control' &&
-      !e.repeat &&
-      !e.altKey &&
-      !e.shiftKey &&
-      !e.metaKey
+      (fieldName === 'unit_price' || fieldName === 'loose_rate') &&
+      handleCtrlRateHistoryKeyDown(e, rowIdx, fieldName, `${prefix}_${fieldName}`)
     ) {
-      ctrlPriceHistoryArmedRef.current = true;
-      setSelectedRowIndex(rowIdx);
-      fetchAndApplyItemHistory(
-        rowIdx,
-        Number(row.item_id || 0),
-        customerAccountId,
-        invoiceType,
-        false,
-        row.item_code,
-        row.variant_id || null
-      );
-      setShowCompactHistoryPopup(true);
       return;
     }
 
@@ -4696,41 +5244,19 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       }
     }
 
+    // Ctrl in Price (unit_price) or Loose Rate (loose_rate) -> MS Access Historical Price/Loose Rate Dropdown
+    if (
+      (colName === 'unit_price' || colName === 'loose_rate') &&
+      handleCtrlRateHistoryKeyDown(e, rowIndex, colName, `cell_${rowIndex}_${colName}`)
+    ) {
+      return;
+    }
+
     if (e.key === 'Escape' && showCompactHistoryPopup) {
       e.preventDefault();
       e.stopPropagation();
       ctrlPriceHistoryArmedRef.current = false;
       setShowCompactHistoryPopup(false);
-      return;
-    }
-
-    if (ctrlPriceHistoryArmedRef.current && e.ctrlKey && e.key !== 'Control') {
-      ctrlPriceHistoryArmedRef.current = false;
-      setShowCompactHistoryPopup(false);
-    }
-
-    // Ctrl while Sale Price field is focused -> Open Customer+Item History once per key press
-    if (
-      colName === 'unit_price' &&
-      row?.item_id &&
-      e.key === 'Control' &&
-      !e.repeat &&
-      !e.altKey &&
-      !e.shiftKey &&
-      !e.metaKey
-    ) {
-      ctrlPriceHistoryArmedRef.current = true;
-      setSelectedRowIndex(rowIndex);
-      fetchAndApplyItemHistory(
-        rowIndex,
-        Number(row.item_id || 0),
-        customerAccountId,
-        invoiceType,
-        false,
-        row.item_code,
-        row.variant_id || null
-      );
-      setShowCompactHistoryPopup(true);
       return;
     }
 
@@ -5073,7 +5599,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         if (e.repeat) return;
         handleOpenSalesItemMasterF9();
       } else if (e.key === 'Escape') {
-        if (showCompactHistoryPopup) {
+        if (ctrlRateHistoryDropdown?.isOpen) {
+          e.preventDefault();
+          ctrlPriceHistoryArmedRef.current = false;
+          setCtrlRateHistoryDropdown(null);
+        } else if (showCompactHistoryPopup) {
           e.preventDefault();
           setShowCompactHistoryPopup(false);
         } else if (showItemListModal) {
@@ -6630,7 +7160,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                               onKeyDown={(e) => handlePosFieldKeyDown(e, rIdx, 'unit_price', true)}
                               title={
                                 row.item_id
-                                  ? 'Sale Rate — Press Ctrl to view Customer Item History, or Space / H / F4 for Sales Price History'
+                                  ? 'Sale Rate — Press Ctrl to open Customer Price History dropdown'
                                   : 'Sale Rate'
                               }
                               className="w-full px-1.5 py-1 text-right font-mono font-bold text-xs text-slate-900 rounded border border-transparent focus:border-emerald-500 bg-transparent focus:bg-white outline-none tabular-nums"
@@ -6646,6 +7176,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                               onFocus={() => setSelectedRowIndex(rIdx)}
                               onChange={(e) => updateRowField(rIdx, 'loose_rate', e.target.value)}
                               onKeyDown={(e) => handlePosFieldKeyDown(e, rIdx, 'loose_rate', true)}
+                              title={
+                                row.item_id
+                                  ? 'Loose Rate — Press Ctrl to open Customer Loose Rate History dropdown'
+                                  : 'Loose Rate'
+                              }
                               className="w-full px-1.5 py-1 text-right font-mono font-semibold text-xs text-blue-950 rounded border border-transparent focus:border-blue-500 bg-transparent focus:bg-white outline-none disabled:opacity-40 tabular-nums"
                             />
                           </td>
@@ -6986,10 +7521,21 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                 historyData={activeItemHistory}
                 loading={historyLoading}
                 onClose={() => setShowCompactHistoryPopup(false)}
-                onApplySaleRate={(rate, disc1Pct, disc2Pct = 0) => {
-                  updateRowField(selectedRowIndex, 'unit_price', round2(rate));
-                  updateRowField(selectedRowIndex, 'discount_1_percent', clampDiscountPercent(disc1Pct));
-                  updateRowField(selectedRowIndex, 'discount_2_percent', clampDiscountPercent(disc2Pct));
+                onApplySaleRate={(rate) => {
+                  setRows((prev) => {
+                    const next = [...prev];
+                    const cur = next[selectedRowIndex];
+                    if (!cur) return prev;
+                    next[selectedRowIndex] = recalcRow({
+                      ...cur,
+                      unit_price: round2(rate),
+                      loose_rate: cur.loose_rate,
+                      isLooseRateManuallyEdited: true,
+                      isRateManuallyEdited: true,
+                      rateSuggestionSource: 'customer_last_sale',
+                    });
+                    return next;
+                  });
                 }}
               />
             )}
@@ -8204,7 +8750,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'unit_price')}
                                 title={
                                   row.item_id
-                                    ? 'Sale Price — Press Ctrl to view Customer Item History, or Space / H / F4 for Sales Price History'
+                                    ? 'Sale Price — Press Ctrl to open Customer Price History dropdown'
                                     : 'Sale Price'
                                 }
                                 className="w-full px-1 py-0 border border-transparent focus:border-blue-600 focus:bg-white text-right font-mono font-bold text-slate-900 bg-transparent text-[11px] h-[15px] leading-none outline-none"
@@ -8270,7 +8816,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 onChange={(e) => updateRowField(rIdx, 'loose_rate', e.target.value)}
                                 onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'loose_rate')}
                                 className="w-full px-1 py-0 border border-transparent focus:border-blue-600 focus:bg-white text-right font-mono font-bold text-blue-950 bg-transparent text-[11px] h-[15px] leading-none outline-none disabled:opacity-40"
-                                title="Loose Rate per unit"
+                                title={
+                                  row.item_id
+                                    ? 'Loose Rate — Press Ctrl to open Customer Loose Rate History dropdown'
+                                    : 'Loose Rate per unit'
+                                }
                               />
                             </td>
                           );
@@ -8780,10 +9330,21 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               historyData={activeItemHistory}
               loading={historyLoading}
               onClose={() => setShowCompactHistoryPopup(false)}
-              onApplySaleRate={(rate, disc1Pct, disc2Pct = 0) => {
-                updateRowField(selectedRowIndex, 'unit_price', round2(rate));
-                updateRowField(selectedRowIndex, 'discount_1_percent', clampDiscountPercent(disc1Pct));
-                updateRowField(selectedRowIndex, 'discount_2_percent', clampDiscountPercent(disc2Pct));
+              onApplySaleRate={(rate) => {
+                setRows((prev) => {
+                  const next = [...prev];
+                  const cur = next[selectedRowIndex];
+                  if (!cur) return prev;
+                  next[selectedRowIndex] = recalcRow({
+                    ...cur,
+                    unit_price: round2(rate),
+                    loose_rate: cur.loose_rate,
+                    isLooseRateManuallyEdited: true,
+                    isRateManuallyEdited: true,
+                    rateSuggestionSource: 'customer_last_sale',
+                  });
+                  return next;
+                });
               }}
             />
           )}
@@ -10160,17 +10721,19 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         onClose={() => setPendingVariantPicker(null)}
       />
 
+      {renderCtrlRateHistoryDropdown()}
+
       {/* ================= MODAL 10: CUSTOMER SALES PRICE HISTORY ================= */}
       <SalesPriceHistoryModal
         isOpen={priceHistoryModalState.isOpen}
         itemId={rows[priceHistoryModalState.rowIndex]?.item_id ?? null}
         itemCode={rows[priceHistoryModalState.rowIndex]?.item_code}
         itemName={rows[priceHistoryModalState.rowIndex]?.item_name}
-        customerId={customerAccountId}
+        customerId={customerAccountId > 0 ? customerAccountId : Number(selectedCustomer?.id || 0)}
         customerName={
           customerAccountId > 0
             ? selectedCustomer?.account_name || customerSearchText || 'Selected Customer'
-            : 'Walk-in Cash Customer'
+            : selectedCustomer?.account_name || 'Walk-in Cash Customer'
         }
         onSelectPrice={(selectedPrice) => {
           const targetIdx = priceHistoryModalState.rowIndex;
@@ -10180,13 +10743,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             const target = next[targetIdx];
             if (!target) return prev;
             const newPrice = round2(selectedPrice);
-            const newLoose = target.isLooseRateManuallyEdited
-              ? target.loose_rate
-              : round2(newPrice / Math.max(1, target.units_per_pack));
             next[targetIdx] = recalcRow({
               ...target,
               unit_price: newPrice,
-              loose_rate: newLoose,
+              loose_rate: target.loose_rate,
+              isLooseRateManuallyEdited: true,
               isRateManuallyEdited: true,
               rateSuggestionSource: 'customer_last_sale',
             });

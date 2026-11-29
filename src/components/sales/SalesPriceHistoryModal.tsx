@@ -47,18 +47,20 @@ export const SalesPriceHistoryModal: React.FC<SalesPriceHistoryModalProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getSalesPriceHistory(itemId, customerId);
+      const res = await api.getSalesPriceHistory(itemId || itemCode || 0, customerId, itemCode);
       const list = Array.isArray(res.records) ? [...res.records] : [];
       list.sort((a, b) => {
         const dCmp = String(b.invoice_date || '').localeCompare(String(a.invoice_date || ''));
         if (dCmp !== 0) return dCmp;
+        const idCmp = Number(b.sale_id || 0) - Number(a.sale_id || 0);
+        if (idCmp !== 0) return idCmp;
         const invCmp = String(b.invoice_number || '').localeCompare(
           String(a.invoice_number || ''),
           undefined,
           { numeric: true }
         );
         if (invCmp !== 0) return invCmp;
-        return Number(b.sale_id || 0) - Number(a.sale_id || 0);
+        return Number(b.sale_item_id || 0) - Number(a.sale_item_id || 0);
       });
       setRecords(list);
       setResolvedCustomerName(res.customerName || customerName || 'Walk-in Cash Customer');

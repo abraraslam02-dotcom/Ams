@@ -184,6 +184,33 @@ class OfflineSyncManager {
     if (savedCounterName) this.counterName = String(savedCounterName);
     if (savedTerminalType) this.terminalType = savedTerminalType;
     this.lastSyncedAt = await offlineStorage.getMeta('last_synced_at');
+
+    // Always verify server dbResetEpoch on startup (even in OFFLINE mode against local SQLite server)
+    // so stale browser IndexedDB caches are immediately purged after any database reset.
+    try {
+      const statusRes = await fetch(`/api/sync/status?_t=${Date.now()}`, {
+        headers: getStoredAuthHeaders(),
+        cache: 'no-store',
+      });
+      if (statusRes.ok) {
+        const statusJson = await statusRes.json().catch(() => null);
+        const serverResetEpoch = String(statusJson?.dbResetEpoch || '').trim();
+        if (serverResetEpoch) {
+          const storedMetaEpoch = String((await offlineStorage.getMeta('db_reset_epoch')) || '').trim();
+          const storedLsEpoch =
+            typeof window !== 'undefined'
+              ? String(window.localStorage.getItem('ams_db_reset_epoch') || '').trim()
+              : '';
+          if (storedMetaEpoch !== serverResetEpoch || storedLsEpoch !== serverResetEpoch) {
+            await offlineStorage.purgeBusinessDataForReset(serverResetEpoch);
+            this.lastSyncedAt = null;
+          }
+        }
+      }
+    } catch {
+      // ignore offline startup status check
+    }
+
     await this.refreshPendingCount();
 
     // Local-First Automatic Sync: when internet reconnects and Super Admin selected ONLINE mode, sync pending items automatically

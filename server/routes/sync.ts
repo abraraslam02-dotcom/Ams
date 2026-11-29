@@ -693,7 +693,7 @@ syncRouter.post('/push', (req: Request, res: Response) => {
     const serverResetAt = getDbResetTimestamp(db);
     const clientResetEpoch = String(req.body?.dbResetEpoch || '').trim();
 
-    if (serverResetEpoch && clientResetEpoch && clientResetEpoch !== serverResetEpoch) {
+    if (serverResetEpoch && (!clientResetEpoch || clientResetEpoch !== serverResetEpoch)) {
       const cloudSync = getCloudSyncResponseMeta();
       return res.json({
         success: false,

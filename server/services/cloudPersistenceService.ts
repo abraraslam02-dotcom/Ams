@@ -6,6 +6,7 @@ import {
   isDatabaseOpen,
   checkpointDatabaseWal,
 } from '../db/connection.ts';
+import { getDbResetEpoch, getDbResetTimestamp } from '../db/resetState.ts';
 import {
   isOfflineOperatingMode,
   getPersistedOperatingModeState,
@@ -584,6 +585,18 @@ export async function cloudPersistenceMiddleware(
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  try {
+    if (isDatabaseOpen()) {
+      const db = getDatabase();
+      const epoch = getDbResetEpoch(db);
+      const resetAt = getDbResetTimestamp(db);
+      if (epoch) res.setHeader('X-AMS-Reset-Epoch', epoch);
+      if (resetAt) res.setHeader('X-AMS-Reset-At', resetAt);
+    }
+  } catch {
+    // ignore header lookup error
+  }
+
   const method = req.method.toUpperCase();
   const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
   const routeLabel = req.originalUrl || req.url || '';
@@ -597,14 +610,17 @@ export async function cloudPersistenceMiddleware(
     routeLabel.startsWith('/api/system/firebase-sync') ||
     routeLabel.startsWith('/api/system/reconnect-db');
 
-  if (isMutation && !skipQueue) {
+  if (isMutation) {
     res.on('finish', () => {
-      if (res.statusCode >= 200 && res.statusCode < 300 && !res.locals.__amsMutationQueued) {
-        const bodyTxId =
-          req.body && typeof req.body === 'object'
-            ? String(req.body.client_request_id || req.body.client_tx_id || '').trim() || undefined
-            : undefined;
-        enqueueLocalMutationForCloudSync(method, routeLabel, { clientTxId: bodyTxId });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        checkpointDatabaseWal();
+        if (!skipQueue && !res.locals.__amsMutationQueued) {
+          const bodyTxId =
+            req.body && typeof req.body === 'object'
+              ? String(req.body.client_request_id || req.body.client_tx_id || '').trim() || undefined
+              : undefined;
+          enqueueLocalMutationForCloudSync(method, routeLabel, { clientTxId: bodyTxId });
+        }
       }
     });
   }

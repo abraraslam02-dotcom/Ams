@@ -3,8 +3,6 @@ build/
 dist/
 dev-dist/
 data/backups/
-*.db-wal
-*.db-shm
 *.tmp
 coverage/
 .DS_Store

@@ -302,10 +302,12 @@ export interface SalesPriceHistoryEntry {
   sale_id: number;
   invoice_date: string;
   invoice_number: string;
+  item_code?: string;
   item_name: string;
   quantity: number;
   loose_quantity: number;
   unit_price: number;
+  loose_rate?: number;
   discount_1_percent?: number;
   discount_2_percent?: number;
   net_rate?: number;

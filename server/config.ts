@@ -159,8 +159,33 @@ export function validatePermanentStorageLocation(): PermanentStorageValidation {
   };
 }
 
+function resolveServerPort(): number {
+  const args = process.argv;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--port' && args[i + 1]) {
+      const parsed = parseInt(args[i + 1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    if (args[i].startsWith('--port=')) {
+      const parsed = parseInt(args[i].split('=')[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  if (process.env.AMS_PORT) {
+    const parsed = parseInt(process.env.AMS_PORT, 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  const hasControlPlane =
+    kService.startsWith('ais-dev-') ||
+    fs.existsSync('/app/control-plane-api/control-plane-api');
+  if (hasControlPlane) {
+    return parseInt(process.env.DEFAULT_APP_PORT || '3000', 10);
+  }
+  return parseInt(process.env.PORT || '3000', 10);
+}
+
 export const config = {
-  port: parseInt(process.env.PORT || '3000', 10),
+  port: resolveServerPort(),
   nodeEnv: envScope === 'production' ? 'production' : rawNodeEnv,
   envScope,
   isWindows,

@@ -172,9 +172,14 @@ function openAndConfigureSqlite(dbPath: string, verifyIntegrity: boolean): Datab
   });
   try {
     handle.pragma('busy_timeout = 5000');
-    handle.pragma('journal_mode = WAL');
+    try {
+      handle.pragma('wal_checkpoint(TRUNCATE)');
+    } catch {
+      // ignore if database is not currently in WAL mode
+    }
+    handle.pragma('journal_mode = DELETE');
     handle.pragma('foreign_keys = ON');
-    handle.pragma('synchronous = NORMAL');
+    handle.pragma('synchronous = FULL');
 
     if (verifyIntegrity && !verifyOpenedDatabaseIntegrity(handle)) {
       throw new Error('database disk image is malformed (PRAGMA integrity_check failed)');
@@ -203,7 +208,7 @@ function salvageMalformedSqliteDatabase(sourceCorruptPath: string, targetCleanPa
     if (fs.existsSync(tmpRebuildPath)) fs.unlinkSync(tmpRebuildPath);
     srcDb = new Database(sourceCorruptPath, { readonly: true });
     dstDb = new Database(tmpRebuildPath);
-    dstDb.pragma('journal_mode = WAL');
+    dstDb.pragma('journal_mode = DELETE');
     dstDb.pragma('foreign_keys = OFF');
 
     const schemaObjects = srcDb
@@ -553,9 +558,9 @@ export function syncRuntimeToSeedDatabase(): boolean {
   try {
     const db = getDatabase();
     try {
-      db.pragma('wal_checkpoint(PASSIVE)');
+      db.pragma('wal_checkpoint(TRUNCATE)');
     } catch {
-      // ignore passive checkpoint warning
+      // ignore checkpoint warning when in DELETE journal mode
     }
 
     if (

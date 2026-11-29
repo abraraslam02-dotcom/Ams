@@ -1421,39 +1421,77 @@ salesRouter.get('/item-history', handleGetItemHistory);
 salesRouter.get('/item-history/:itemId', handleGetItemHistory);
 
 /**
- * GET /api/sales/price-history/:itemId?customerId=...
- * Customer + Item specific Sales Price History (all completed invoices, sorted newest date DESC then invoice_number DESC).
+ * GET /api/sales/price-history/:itemId?customerId=...&itemCode=...&excludeSaleId=...
+ * Customer + Item specific Sales Price & Loose Rate History (saved completed invoices, sorted newest date DESC then transaction ID / invoice sequence DESC).
  */
 salesRouter.get('/price-history/:itemId', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
-    const itemId = Number(req.params.itemId || 0);
-    const customerId = Number(req.query.customerId || 0);
+    const rawParam = String(req.params.itemId || '').trim();
+    const rawQueryCode = String(req.query.itemCode || '').trim();
+    const paramId = /^\d+$/.test(rawParam) ? Number(rawParam) : 0;
+    const rawCustomerId = Number(req.query.customerId || 0);
+    const excludeSaleId = Number(req.query.excludeSaleId || 0);
 
-    if (!itemId) {
-      return res.status(400).json({ success: false, error: 'Valid itemId is required.' });
+    let itemRow: { id: number; item_code: string; item_name: string } | undefined;
+    if (rawQueryCode) {
+      itemRow = db
+        .prepare('SELECT id, item_code, item_name FROM items WHERE LOWER(TRIM(item_code)) = LOWER(TRIM(?)) LIMIT 1')
+        .get(rawQueryCode) as { id: number; item_code: string; item_name: string } | undefined;
+    }
+    if (!itemRow && paramId > 0) {
+      itemRow = db
+        .prepare('SELECT id, item_code, item_name FROM items WHERE id = ? LIMIT 1')
+        .get(paramId) as { id: number; item_code: string; item_name: string } | undefined;
+    }
+    if (!itemRow && rawParam && !paramId) {
+      itemRow = db
+        .prepare('SELECT id, item_code, item_name FROM items WHERE LOWER(TRIM(item_code)) = LOWER(TRIM(?)) LIMIT 1')
+        .get(rawParam) as { id: number; item_code: string; item_name: string } | undefined;
     }
 
-    const itemRow = db
-      .prepare('SELECT id, item_code, item_name FROM items WHERE id = ?')
-      .get(itemId) as { id: number; item_code: string; item_name: string } | undefined;
-
-    if (!itemRow) {
-      return res.status(404).json({ success: false, error: 'Item not found.' });
+    if (!itemRow && !rawQueryCode && !rawParam) {
+      return res.status(400).json({ success: false, error: 'Valid itemId or itemCode is required.' });
     }
+
+    const resolvedItemId = Number(itemRow?.id || paramId || 0);
+    const canonicalItemCode = String(itemRow?.item_code || rawQueryCode || rawParam || '').trim();
+    const canonicalItemName = String(itemRow?.item_name || '').trim();
+
+    const codeSet = new Set<string>();
+    if (canonicalItemCode) codeSet.add(canonicalItemCode.toLowerCase());
+    if (rawQueryCode) codeSet.add(rawQueryCode.toLowerCase());
+    if (rawParam && !paramId) codeSet.add(rawParam.toLowerCase());
+    if (resolvedItemId > 0) {
+      try {
+        const histCodes = db
+          .prepare('SELECT item_code FROM item_code_history WHERE item_id = ?')
+          .all(resolvedItemId) as Array<{ item_code: string }>;
+        for (const hc of histCodes) {
+          const c = String(hc?.item_code || '').trim().toLowerCase();
+          if (c) codeSet.add(c);
+        }
+      } catch {
+        // ignore if item_code_history table not present
+      }
+    }
+    const codeList = Array.from(codeSet);
+    const codePlaceholders = codeList.length > 0 ? codeList.map(() => '?').join(',') : "''";
+
+    const effectiveCustomerId = rawCustomerId > 0 ? rawCustomerId : getSystemAccountId('CUS-1001');
 
     let customerName = 'Walk-in Cash Customer';
-    if (customerId > 0) {
+    if (effectiveCustomerId > 0) {
       const custRow = db
         .prepare('SELECT id, account_name FROM accounts WHERE id = ?')
-        .get(customerId) as { id: number; account_name: string } | undefined;
+        .get(effectiveCustomerId) as { id: number; account_name: string } | undefined;
       if (custRow?.account_name) {
         customerName = custRow.account_name;
       }
     }
 
     const records =
-      customerId > 0
+      effectiveCustomerId > 0
         ? (db
             .prepare(`
               SELECT
@@ -1461,10 +1499,16 @@ salesRouter.get('/price-history/:itemId', (req: Request, res: Response) => {
                 si.sale_id,
                 s.invoice_date,
                 s.invoice_number,
-                COALESCE(NULLIF(TRIM(si.item_name), ''), i.item_name, '') as item_name,
+                COALESCE(NULLIF(TRIM(si.item_code), ''), NULLIF(TRIM(i.item_code), ''), ?) as item_code,
+                COALESCE(NULLIF(TRIM(si.item_name), ''), i.item_name, ?) as item_name,
                 COALESCE(si.quantity, 0) as quantity,
                 COALESCE(si.loose_quantity, 0) as loose_quantity,
                 COALESCE(si.unit_price, 0) as unit_price,
+                COALESCE(
+                  NULLIF(si.loose_rate, 0),
+                  ROUND(COALESCE(si.unit_price, 0) / MAX(1, COALESCE(NULLIF(si.units_per_pack, 0), NULLIF(i.units_per_pack, 0), 1)), 2),
+                  0
+                ) as loose_rate,
                 COALESCE(si.discount_1_percent, 0) as discount_1_percent,
                 COALESCE(si.discount_2_percent, 0) as discount_2_percent,
                 COALESCE(si.net_rate, 0) as net_rate,
@@ -1474,15 +1518,31 @@ salesRouter.get('/price-history/:itemId', (req: Request, res: Response) => {
               FROM sale_items si
               INNER JOIN sales s ON s.id = si.sale_id
               LEFT JOIN items i ON i.id = si.item_id
-              WHERE si.item_id = ?
-                AND s.customer_account_id = ?
-                AND s.status = 'completed'
-              ORDER BY s.invoice_date DESC, s.invoice_number DESC, s.id DESC, si.id DESC
+              WHERE s.customer_account_id = ?
+                AND (
+                  LOWER(TRIM(COALESCE(NULLIF(TRIM(si.item_code), ''), i.item_code, ''))) IN (${codePlaceholders})
+                  OR (si.item_id = ? AND ? > 0)
+                )
+                AND LOWER(TRIM(COALESCE(s.status, 'completed'))) IN ('completed', 'posted')
+                AND (? <= 0 OR s.id != ?)
+              ORDER BY DATE(s.invoice_date) DESC, s.invoice_date DESC, s.id DESC, s.invoice_number DESC, si.id DESC
+              LIMIT 50
             `)
-            .all(itemId, customerId) as Array<Record<string, unknown>>).map((row) => {
+            .all(
+              canonicalItemCode,
+              canonicalItemName,
+              effectiveCustomerId,
+              ...codeList,
+              resolvedItemId,
+              resolvedItemId,
+              excludeSaleId,
+              excludeSaleId
+            ) as Array<Record<string, unknown>>).map((row) => {
               const seq = resolveLineSequentialDiscounts(row as any, Number(row.unit_price || 0));
               return {
                 ...row,
+                unit_price: round2(Number(row.unit_price || 0)),
+                loose_rate: round2(Number(row.loose_rate || 0)),
                 discount_1_percent: seq.discount_1_percent,
                 discount_2_percent: seq.discount_2_percent,
                 net_rate: seq.net_rate,
@@ -1492,11 +1552,11 @@ salesRouter.get('/price-history/:itemId', (req: Request, res: Response) => {
 
     return res.json({
       success: true,
-      itemId,
-      customerId: customerId > 0 ? customerId : null,
+      itemId: resolvedItemId,
+      customerId: effectiveCustomerId > 0 ? effectiveCustomerId : null,
       customerName,
-      itemCode: itemRow.item_code,
-      itemName: itemRow.item_name,
+      itemCode: canonicalItemCode,
+      itemName: canonicalItemName,
       records,
     });
   } catch (err: unknown) {
