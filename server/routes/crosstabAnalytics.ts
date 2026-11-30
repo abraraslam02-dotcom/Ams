@@ -1,4 +1,5 @@
-import { Router, Request, Response } from 'express';
+import { Router } from 'express';
+import type { Request, Response } from 'express';
 import { getDatabase } from '../db/connection.ts';
 
 export const crosstabAnalyticsRouter = Router();
@@ -67,30 +68,43 @@ export interface CrosstabQueryFilters {
   category: string;
   company: string;
   salesman: string;
-  transactionType: 'ALL' | 'SALES' | 'SALES_RETURN' | 'PURCHASE' | 'PURCHASE_RETURN';
+  transactionType: 'ALL' | 'SALE' | 'SALE_RETURN' | 'PURCHASE' | 'PURCHASE_RETURN';
   invoiceType: string;
   // Optional drilldown exact dimension filters
   exactItemKey?: string;
+  exactItemCode?: string;
   exactTown?: string;
   exactMonth?: string;
   exactCustomerKey?: string;
   exactCompany?: string;
   exactSalesman?: string;
   exactCategory?: string;
+  exactTxType?: string;
 }
 
 function parseFiltersFromQuery(q: Record<string, any>): CrosstabQueryFilters {
   const rawTxType = String(q.transactionType || 'ALL').trim().toUpperCase();
-  const validTxTypes = ['ALL', 'SALES', 'SALES_RETURN', 'PURCHASE', 'PURCHASE_RETURN'];
+  const normalizedTxType =
+    rawTxType === 'SALES'
+      ? 'SALE'
+      : rawTxType === 'SALES_RETURN'
+      ? 'SALE_RETURN'
+      : rawTxType;
+  const validTxTypes = ['ALL', 'SALE', 'SALE_RETURN', 'PURCHASE', 'PURCHASE_RETURN'];
   const transactionType = (
-    validTxTypes.includes(rawTxType) ? rawTxType : 'ALL'
+    validTxTypes.includes(normalizedTxType) ? normalizedTxType : 'ALL'
   ) as CrosstabQueryFilters['transactionType'];
+
+  const pickOpt = (a: unknown, b?: unknown): string | undefined => {
+    const val = a !== undefined && a !== '' ? a : b;
+    return val !== undefined && String(val).trim() !== '' ? String(val).trim() : undefined;
+  };
 
   return {
     fromDate: String(q.fromDate || '').trim(),
     toDate: String(q.toDate || '').trim(),
     town: String(q.town || '').trim(),
-    customerId: String(q.customerId || '').trim(),
+    customerId: String(q.customerId || q.customer || '').trim(),
     customerName: String(q.customerName || '').trim(),
     itemCode: String(q.itemCode || '').trim(),
     itemName: String(q.itemName || '').trim(),
@@ -99,13 +113,15 @@ function parseFiltersFromQuery(q: Record<string, any>): CrosstabQueryFilters {
     salesman: String(q.salesman || '').trim(),
     transactionType,
     invoiceType: String(q.invoiceType || '').trim(),
-    exactItemKey: q.exactItemKey !== undefined ? String(q.exactItemKey).trim() : undefined,
-    exactTown: q.exactTown !== undefined ? String(q.exactTown).trim() : undefined,
-    exactMonth: q.exactMonth !== undefined ? String(q.exactMonth).trim() : undefined,
-    exactCustomerKey: q.exactCustomerKey !== undefined ? String(q.exactCustomerKey).trim() : undefined,
-    exactCompany: q.exactCompany !== undefined ? String(q.exactCompany).trim() : undefined,
-    exactSalesman: q.exactSalesman !== undefined ? String(q.exactSalesman).trim() : undefined,
-    exactCategory: q.exactCategory !== undefined ? String(q.exactCategory).trim() : undefined,
+    exactItemKey: pickOpt(q.drill_item, q.exactItemKey),
+    exactItemCode: pickOpt(q.drill_item_code, q.exactItemCode),
+    exactTown: pickOpt(q.drill_town, q.exactTown),
+    exactMonth: pickOpt(q.drill_month, q.exactMonth),
+    exactCustomerKey: pickOpt(q.drill_customer, q.exactCustomerKey),
+    exactCompany: pickOpt(q.drill_company, q.exactCompany),
+    exactSalesman: pickOpt(q.drill_salesman, q.exactSalesman),
+    exactCategory: pickOpt(q.drill_category, q.exactCategory),
+    exactTxType: pickOpt(q.drill_tx_type, q.exactTxType),
   };
 }
 
@@ -444,17 +460,8 @@ function buildWhereClause(filters: CrosstabQueryFilters): {
     params.push(filters.salesman);
   }
   if (filters.transactionType && filters.transactionType !== 'ALL') {
-    const mapKind: Record<string, string> = {
-      SALES: 'SALE',
-      SALES_RETURN: 'SALE_RETURN',
-      PURCHASE: 'PURCHASE',
-      PURCHASE_RETURN: 'PURCHASE_RETURN',
-    };
-    const targetKind = mapKind[filters.transactionType];
-    if (targetKind) {
-      conds.push('ul.tx_kind = ?');
-      params.push(targetKind);
-    }
+    conds.push('ul.tx_kind = ?');
+    params.push(filters.transactionType);
   }
   if (filters.invoiceType && filters.invoiceType.toUpperCase() !== 'ALL') {
     conds.push('LOWER(TRIM(ul.invoice_type)) = LOWER(TRIM(?))');
@@ -462,11 +469,19 @@ function buildWhereClause(filters: CrosstabQueryFilters): {
   }
 
   // Exact drilldown coordinates when double-clicking a matrix cell or clicking a chart segment
-  if (filters.exactItemKey) {
+  if (filters.exactItemCode) {
+    conds.push('LOWER(TRIM(ul.item_code)) = LOWER(TRIM(?))');
+    params.push(filters.exactItemCode);
+  } else if (filters.exactItemKey) {
     conds.push(
-      "(LOWER(TRIM(ul.item_code || ' — ' || ul.item_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(ul.item_code)) = LOWER(TRIM(?)) OR LOWER(TRIM(ul.item_name)) = LOWER(TRIM(?)))"
+      "(LOWER(TRIM(ul.item_code || ' - ' || ul.item_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(ul.item_code || ' — ' || ul.item_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(ul.item_code)) = LOWER(TRIM(?)) OR LOWER(TRIM(ul.item_name)) = LOWER(TRIM(?)))"
     );
-    params.push(filters.exactItemKey, filters.exactItemKey, filters.exactItemKey);
+    params.push(
+      filters.exactItemKey,
+      filters.exactItemKey,
+      filters.exactItemKey,
+      filters.exactItemKey
+    );
   }
   if (filters.exactTown) {
     conds.push('LOWER(TRIM(ul.town_name)) = LOWER(TRIM(?))');
@@ -491,6 +506,10 @@ function buildWhereClause(filters: CrosstabQueryFilters): {
   if (filters.exactCategory) {
     conds.push('LOWER(TRIM(ul.category_name)) = LOWER(TRIM(?))');
     params.push(filters.exactCategory);
+  }
+  if (filters.exactTxType) {
+    conds.push('UPPER(TRIM(ul.tx_kind)) = UPPER(TRIM(?))');
+    params.push(filters.exactTxType);
   }
 
   return {
@@ -629,6 +648,8 @@ crosstabAnalyticsRouter.get('/meta', (_req: Request, res: Response) => {
         new Set(['Retail', 'Wholesale', ...invoiceTypeRows.map((r) => r.invoice_type)])
       ),
       dateBounds: {
+        min_date: dateBounds?.min_date || null,
+        max_date: dateBounds?.max_date || null,
         minDate: dateBounds?.min_date || null,
         maxDate: dateBounds?.max_date || null,
       },
@@ -655,18 +676,27 @@ function runAggregatedAnalyticsQuery(filters: CrosstabQueryFilters) {
       ul.item_id,
       ul.item_code,
       ul.item_name,
+      (ul.item_code || ' - ' || ul.item_name) AS dim_item,
       (ul.item_code || ' — ' || ul.item_name) AS item_display,
       ul.packing,
+      ul.town_name AS dim_town,
       ul.town_name,
+      ul.month_key AS dim_month,
       ul.month_key,
       ul.party_id,
       ul.party_code,
+      ul.customer_name AS dim_customer,
       ul.customer_name,
+      ul.company_name AS dim_company,
       ul.company_name,
+      ul.salesman_name AS dim_salesman,
       ul.salesman_name,
+      ul.category_name AS dim_category,
       ul.category_name,
       COUNT(DISTINCT CASE WHEN ul.tx_kind = 'SALE' THEN ul.tx_id END) AS sale_invoice_count,
       COUNT(DISTINCT ul.tx_id || ':' || ul.tx_kind) AS total_tx_count,
+      COUNT(DISTINCT ul.tx_id || ':' || ul.tx_kind) AS tx_count,
+      COUNT(*) AS line_count,
       ROUND(SUM(ul.sales_qty), 2) AS sales_qty,
       ROUND(SUM(ul.gross_sales_amount), 2) AS gross_sales_amount,
       ROUND(SUM(ul.discount_amount), 2) AS discount_amount,
@@ -713,6 +743,8 @@ function runAggregatedAnalyticsQuery(filters: CrosstabQueryFilters) {
   const cells = db.prepare(sql).all(...params) as Array<Record<string, any>>;
 
   const summary = {
+    tx_count: 0,
+    line_count: 0,
     sales_qty: 0,
     gross_sales_amount: 0,
     discount_amount: 0,
@@ -727,6 +759,7 @@ function runAggregatedAnalyticsQuery(filters: CrosstabQueryFilters) {
     purchase_return_amount: 0,
     gross_profit: 0,
     sale_or_ret_lines: 0,
+    total_sales_lines: 0,
     reliable_cost_lines: 0,
     has_reliable_cost: true,
     total_cells: cells.length,
@@ -734,10 +767,13 @@ function runAggregatedAnalyticsQuery(filters: CrosstabQueryFilters) {
 
   for (const c of cells) {
     c.month_label = formatMonthLabel(String(c.month_key || ''));
+    c.total_sales_lines = Number(c.sale_or_ret_lines || 0);
     c.has_reliable_cost =
       Number(c.sale_or_ret_lines || 0) === 0 ||
       Number(c.reliable_cost_lines || 0) >= Number(c.sale_or_ret_lines || 0);
 
+    summary.tx_count += Number(c.tx_count || 0);
+    summary.line_count += Number(c.line_count || 0);
     summary.sales_qty = round2(summary.sales_qty + Number(c.sales_qty || 0));
     summary.gross_sales_amount = round2(
       summary.gross_sales_amount + Number(c.gross_sales_amount || 0)
@@ -762,6 +798,7 @@ function runAggregatedAnalyticsQuery(filters: CrosstabQueryFilters) {
     );
     summary.gross_profit = round2(summary.gross_profit + Number(c.gross_profit || 0));
     summary.sale_or_ret_lines += Number(c.sale_or_ret_lines || 0);
+    summary.total_sales_lines += Number(c.sale_or_ret_lines || 0);
     summary.reliable_cost_lines += Number(c.reliable_cost_lines || 0);
   }
 
@@ -930,7 +967,9 @@ crosstabAnalyticsRouter.get('/drilldown', (req: Request, res: Response) => {
       ${cte}
       SELECT
         ul.tx_kind,
+        ul.tx_kind AS tx_type,
         ul.tx_id,
+        ul.tx_id AS invoice_id,
         ul.line_id,
         ul.tx_date AS invoice_date,
         ul.month_key,
@@ -946,6 +985,7 @@ crosstabAnalyticsRouter.get('/drilldown', (req: Request, res: Response) => {
         ul.item_name,
         ul.company_name,
         ul.category_name,
+        ul.category_name AS item_category,
         ul.packing,
         ROUND(ul.pack_qty, 2) AS pack_qty,
         ROUND(ul.loose_qty, 2) AS loose_qty,
@@ -1027,6 +1067,7 @@ crosstabAnalyticsRouter.get('/drilldown', (req: Request, res: Response) => {
             measure === 'net_sales_qty' ||
             measure === 'gross_profit') &&
           r.tx_kind === 'SALE_RETURN';
+        acc.count += 1;
         acc.quantity = round2(
           acc.quantity + (isNeg ? Number(r.signed_quantity || 0) : Number(r.quantity || 0))
         );
@@ -1041,6 +1082,7 @@ crosstabAnalyticsRouter.get('/drilldown', (req: Request, res: Response) => {
         return acc;
       },
       {
+        count: 0,
         quantity: 0,
         gross_amount: 0,
         discount_amount: 0,

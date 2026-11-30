@@ -1075,7 +1075,13 @@ function AppContent() {
           ) : (
             <>
               {/* EXECUTIVE DASHBOARD */}
-              {activeTab === 'dashboard' && <DashboardView onSelectTab={handleSelectTab} />}
+              {activeTab === 'dashboard' && (
+                <DashboardView
+                  onSelectTab={handleSelectTab}
+                  onOpenSalesInvoice={handleResumeFromRegister}
+                  onOpenPurchaseInvoice={handleOpenPurchaseFromLookup}
+                />
+              )}
 
               {/* H. SYSTEM & SETTINGS — LOGS */}
               {activeTab === 'audit-logs' && (

@@ -1840,8 +1840,95 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
       )
       .get(startDate, endDate) as { netRevenue: number; totalCost: number };
 
+    const yesterdayIso = addDaysToIsoDate(todayIso, -1);
+    const parseUtcDay = (iso: string) => {
+      const [y, m, d] = iso.split('-').map(Number);
+      return Date.UTC(y || 2026, (m || 1) - 1, d || 1);
+    };
+    const spanDays = Math.max(0, Math.round((parseUtcDay(endDate) - parseUtcDay(startDate)) / 86400000));
+    const prevPeriodEnd = addDaysToIsoDate(startDate, -1);
+    const prevPeriodStart = addDaysToIsoDate(prevPeriodEnd, -spanDays);
+
+    const yesterdaySalesRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(net_total), 0) AS total, COUNT(*) AS cnt
+         FROM sales
+         WHERE LOWER(status) = 'completed' AND date(invoice_date) = date(?)`
+      )
+      .get(yesterdayIso) as { total: number; cnt: number };
+
+    const prevPeriodSalesRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(net_total), 0) AS total, COUNT(*) AS cnt
+         FROM sales
+         WHERE LOWER(status) = 'completed' AND date(invoice_date) BETWEEN date(?) AND date(?)`
+      )
+      .get(prevPeriodStart, prevPeriodEnd) as { total: number; cnt: number };
+
+    const yesterdayPurchasesRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(net_total), 0) AS total, COUNT(*) AS cnt
+         FROM purchases
+         WHERE LOWER(status) = 'completed' AND date(bill_date) = date(?)`
+      )
+      .get(yesterdayIso) as { total: number; cnt: number };
+
+    const prevPeriodPurchasesRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(net_total), 0) AS total, COUNT(*) AS cnt
+         FROM purchases
+         WHERE LOWER(status) = 'completed' AND date(bill_date) BETWEEN date(?) AND date(?)`
+      )
+      .get(prevPeriodStart, prevPeriodEnd) as { total: number; cnt: number };
+
+    const yesterdayProfitRow = db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN si.total_units > 0 THEN si.taxable_amount * ((si.total_units - COALESCE(si.returned_total_units, 0)) * 1.0 / si.total_units) ELSE 0 END), 0) AS netRevenue,
+           COALESCE(SUM((si.total_units - COALESCE(si.returned_total_units, 0)) * (${effectiveUnitCostSql})), 0) AS totalCost,
+           SUM(CASE WHEN (${effectiveUnitCostSql}) > 0 THEN 1 ELSE 0 END) AS costedLines,
+           COUNT(*) AS totalLines
+         FROM sale_items si
+         INNER JOIN sales s ON s.id = si.sale_id
+         LEFT JOIN items i ON i.id = si.item_id
+         LEFT JOIN inventory inv ON inv.id = si.inventory_id
+         WHERE LOWER(s.status) = 'completed' AND date(s.invoice_date) = date(?)`
+      )
+      .get(yesterdayIso) as { netRevenue: number; totalCost: number; costedLines: number; totalLines: number };
+
+    const prevPeriodProfitRow = db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN si.total_units > 0 THEN si.taxable_amount * ((si.total_units - COALESCE(si.returned_total_units, 0)) * 1.0 / si.total_units) ELSE 0 END), 0) AS netRevenue,
+           COALESCE(SUM((si.total_units - COALESCE(si.returned_total_units, 0)) * (${effectiveUnitCostSql})), 0) AS totalCost,
+           SUM(CASE WHEN (${effectiveUnitCostSql}) > 0 THEN 1 ELSE 0 END) AS costedLines,
+           COUNT(*) AS totalLines
+         FROM sale_items si
+         INNER JOIN sales s ON s.id = si.sale_id
+         LEFT JOIN items i ON i.id = si.item_id
+         LEFT JOIN inventory inv ON inv.id = si.inventory_id
+         WHERE LOWER(s.status) = 'completed' AND date(s.invoice_date) BETWEEN date(?) AND date(?)`
+      )
+      .get(prevPeriodStart, prevPeriodEnd) as { netRevenue: number; totalCost: number; costedLines: number; totalLines: number };
+
+    const costCoverageRow = db
+      .prepare(
+        `SELECT
+           COUNT(*) AS totalLines,
+           SUM(CASE WHEN (${effectiveUnitCostSql}) > 0 THEN 1 ELSE 0 END) AS costedLines
+         FROM sale_items si
+         INNER JOIN sales s ON s.id = si.sale_id
+         LEFT JOIN items i ON i.id = si.item_id
+         LEFT JOIN inventory inv ON inv.id = si.inventory_id
+         WHERE LOWER(s.status) = 'completed'`
+      )
+      .get() as { totalLines: number; costedLines: number };
+
+    const hasReliableCostData = Number(costCoverageRow?.costedLines || 0) > 0;
     const todayGrossProfit = Number((todayProfitRow.netRevenue - todayProfitRow.totalCost).toFixed(2));
     const periodGrossProfit = Number((periodProfitRow.netRevenue - periodProfitRow.totalCost).toFixed(2));
+    const yesterdayGrossProfit = Number(((yesterdayProfitRow?.netRevenue || 0) - (yesterdayProfitRow?.totalCost || 0)).toFixed(2));
+    const prevPeriodGrossProfit = Number(((prevPeriodProfitRow?.netRevenue || 0) - (prevPeriodProfitRow?.totalCost || 0)).toFixed(2));
 
     // 4. Receivables, Payables, Cash in Hand, Bank Balance
     const receivablesRow = db
@@ -1849,7 +1936,7 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
         `SELECT COALESCE(SUM(CASE WHEN current_balance_type IN ('Debit', 'Dr') THEN current_balance ELSE 0 END), 0) AS total,
                 COUNT(CASE WHEN current_balance_type IN ('Debit', 'Dr') AND current_balance > 0 THEN 1 END) AS cnt
          FROM accounts
-         WHERE LOWER(status) = 'active' AND account_group = 'Customers'`
+         WHERE LOWER(status) = 'active' AND account_group IN ('Customer', 'Customers', 'Customer & Supplier')`
       )
       .get() as { total: number; cnt: number };
 
@@ -1858,7 +1945,7 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
         `SELECT COALESCE(SUM(CASE WHEN current_balance_type IN ('Credit', 'Cr') THEN current_balance ELSE 0 END), 0) AS total,
                 COUNT(CASE WHEN current_balance_type IN ('Credit', 'Cr') AND current_balance > 0 THEN 1 END) AS cnt
          FROM accounts
-         WHERE LOWER(status) = 'active' AND account_group = 'Suppliers'`
+         WHERE LOWER(status) = 'active' AND account_group IN ('Supplier', 'Suppliers', 'Customer & Supplier')`
       )
       .get() as { total: number; cnt: number };
 
@@ -1874,16 +1961,26 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
       .prepare(
         `SELECT COALESCE(SUM(CASE WHEN current_balance_type IN ('Debit', 'Dr') THEN current_balance ELSE -current_balance END), 0) AS total
          FROM accounts
-         WHERE LOWER(status) = 'active' AND account_group = 'Bank Accounts'`
+         WHERE LOWER(status) = 'active' AND account_group IN ('Bank', 'Bank Accounts')`
       )
       .get() as { total: number };
 
-    // 5. Total Items, Low Stock Items Count, Near Expiry Items Count
+    // 5. Total Items, Total Stock Valuation, Low Stock, Out of Stock, Near Expiry, Expired
     const totalItemsRow = db
       .prepare(`SELECT COUNT(*) AS cnt FROM items WHERE LOWER(status) = 'active'`)
       .get() as { cnt: number };
 
-    const lowStockList = db
+    const stockValuationRow = db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN current_pack_qty > 0 THEN current_pack_qty * pack_cost ELSE 0 END), 0) AS totalCostValuation,
+           COALESCE(SUM(CASE WHEN current_pack_qty > 0 THEN current_pack_qty * pack_retail ELSE 0 END), 0) AS totalRetailValuation,
+           COALESCE(SUM(CASE WHEN current_pack_qty > 0 THEN 1 ELSE 0 END), 0) AS activeBatchesCount
+         FROM inventory`
+      )
+      .get() as { totalCostValuation: number; totalRetailValuation: number; activeBatchesCount: number };
+
+    const allStockStatuses = db
       .prepare(
         `SELECT
            i.id,
@@ -1898,7 +1995,6 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
          LEFT JOIN inventory inv ON inv.item_id = i.id
          WHERE LOWER(i.status) = 'active'
          GROUP BY i.id
-         HAVING current_stock_units <= (CASE WHEN COALESCE(i.minimum_stock, 0) > 0 THEN i.minimum_stock ELSE 10 END)
          ORDER BY current_stock_units ASC, i.item_name ASC`
       )
       .all() as Array<{
@@ -1911,6 +2007,14 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
       reorder_level: number;
       current_stock_units: number;
     }>;
+
+    const outOfStockList = allStockStatuses.filter((r) => Number(r.current_stock_units || 0) <= 0);
+    const lowStockOnlyList = allStockStatuses.filter(
+      (r) => Number(r.current_stock_units || 0) > 0 && Number(r.current_stock_units || 0) <= Number(r.reorder_level || 10)
+    );
+    const lowStockList = allStockStatuses.filter(
+      (r) => Number(r.current_stock_units || 0) <= Number(r.reorder_level || 10)
+    );
 
     const nearExpiryList = db
       .prepare(
@@ -1930,11 +2034,12 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
          WHERE inv.total_stock_units > 0
            AND inv.expiry_date IS NOT NULL
            AND inv.expiry_date != ''
+           AND date(inv.expiry_date) >= date(?)
            AND date(inv.expiry_date) <= date(?)
          ORDER BY date(inv.expiry_date) ASC
          LIMIT 50`
       )
-      .all(todayIso, addDaysToIsoDate(todayIso, 90)) as Array<{
+      .all(todayIso, todayIso, addDaysToIsoDate(todayIso, 90)) as Array<{
       batch_id: number;
       item_id: number;
       item_code: string;
@@ -1944,6 +2049,44 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
       expiry_date: string;
       total_stock_units: number;
       current_pack_qty: number;
+      days_remaining: number;
+    }>;
+
+    const expiredList = db
+      .prepare(
+        `SELECT
+           inv.id AS batch_id,
+           inv.item_id,
+           i.item_code,
+           i.item_name,
+           i.company_name,
+           inv.batch_number,
+           inv.expiry_date,
+           inv.total_stock_units,
+           inv.current_pack_qty,
+           COALESCE(inv.current_pack_qty * inv.pack_cost, 0) AS cost_value,
+           CAST(julianday(inv.expiry_date) - julianday(?) AS INTEGER) AS days_remaining
+         FROM inventory inv
+         INNER JOIN items i ON i.id = inv.item_id
+         WHERE inv.total_stock_units > 0
+           AND (
+             inv.status = 'expired'
+             OR (inv.expiry_date IS NOT NULL AND inv.expiry_date != '' AND date(inv.expiry_date) < date(?))
+           )
+         ORDER BY date(inv.expiry_date) ASC
+         LIMIT 50`
+      )
+      .all(todayIso, todayIso) as Array<{
+      batch_id: number;
+      item_id: number;
+      item_code: string;
+      item_name: string;
+      company_name: string;
+      batch_number: string;
+      expiry_date: string;
+      total_stock_units: number;
+      current_pack_qty: number;
+      cost_value: number;
       days_remaining: number;
     }>;
 
@@ -2002,6 +2145,22 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
       )
       .all() as Array<{ label: string; sales: number; count: number }>;
 
+    // B2. Town-wise Sales (within selected period)
+    const townWiseSales = db
+      .prepare(
+        `SELECT
+           COALESCE(NULLIF(TRIM(s.town_name), ''), NULLIF(TRIM(a.town_name), ''), NULLIF(TRIM(a.city), ''), 'Unspecified Town') AS townName,
+           COUNT(*) AS invoiceCount,
+           COALESCE(SUM(s.net_total), 0) AS totalSales
+         FROM sales s
+         LEFT JOIN accounts a ON a.id = s.customer_account_id
+         WHERE LOWER(s.status) = 'completed' AND date(s.invoice_date) BETWEEN date(?) AND date(?)
+         GROUP BY townName
+         ORDER BY totalSales DESC
+         LIMIT 12`
+      )
+      .all(startDate, endDate) as Array<{ townName: string; invoiceCount: number; totalSales: number }>;
+
     // C. Purchase vs Sales Comparison Graph (Across selected date range)
     const purchaseByDayRows = db
       .prepare(
@@ -2035,13 +2194,83 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
       };
     });
 
+    // C2. Sales vs Returns (Monthly series + Period totals)
+    let periodSalesReturns = 0;
+    let periodSalesReturnsCount = 0;
+    let salesVsReturnsSeries: Array<{
+      label: string;
+      sales: number;
+      returns: number;
+      netSales: number;
+      salesCount: number;
+      returnsCount: number;
+    }> = [];
+
+    try {
+      const periodRetRow = db
+        .prepare(
+          `SELECT COALESCE(SUM(total_refund_amount), 0) AS total, COUNT(*) AS cnt
+           FROM sale_returns
+           WHERE LOWER(status) = 'completed' AND date(return_date) BETWEEN date(?) AND date(?)`
+        )
+        .get(startDate, endDate) as { total: number; cnt: number } | undefined;
+
+      periodSalesReturns = Number(Number(periodRetRow?.total || 0).toFixed(2));
+      periodSalesReturnsCount = Number(periodRetRow?.cnt || 0);
+
+      const monthlyReturnsRows = db
+        .prepare(
+          `SELECT
+             strftime('%Y-%m', return_date) AS label,
+             COALESCE(SUM(total_refund_amount), 0) AS returns,
+             COUNT(*) AS count
+           FROM sale_returns
+           WHERE LOWER(status) = 'completed'
+           GROUP BY strftime('%Y-%m', return_date)
+           ORDER BY label ASC`
+        )
+        .all() as Array<{ label: string; returns: number; count: number }>;
+
+      const monthSet = new Set<string>();
+      monthlySalesSeries.forEach((r) => monthSet.add(r.label));
+      monthlyReturnsRows.forEach((r) => monthSet.add(r.label));
+      const mSalesMap = new Map(monthlySalesSeries.map((r) => [r.label, r]));
+      const mRetMap = new Map(monthlyReturnsRows.map((r) => [r.label, r]));
+
+      salesVsReturnsSeries = Array.from(monthSet)
+        .sort()
+        .slice(-12)
+        .map((m) => {
+          const s = Number(Number(mSalesMap.get(m)?.sales || 0).toFixed(2));
+          const ret = Number(Number(mRetMap.get(m)?.returns || 0).toFixed(2));
+          return {
+            label: m,
+            sales: s,
+            returns: ret,
+            netSales: Number((s - ret).toFixed(2)),
+            salesCount: Number(mSalesMap.get(m)?.count || 0),
+            returnsCount: Number(mRetMap.get(m)?.count || 0),
+          };
+        });
+    } catch {
+      salesVsReturnsSeries = monthlySalesSeries.map((m) => ({
+        label: m.label,
+        sales: Number(Number(m.sales || 0).toFixed(2)),
+        returns: 0,
+        netSales: Number(Number(m.sales || 0).toFixed(2)),
+        salesCount: Number(m.count || 0),
+        returnsCount: 0,
+      }));
+    }
+
     // D. Profit Analysis Graph (Daily, Monthly, Account-wise, Item-wise)
     const dailyProfitSeries = db
       .prepare(
         `SELECT
            date(s.invoice_date) AS label,
            COALESCE(SUM(CASE WHEN si.total_units > 0 THEN si.taxable_amount * ((si.total_units - COALESCE(si.returned_total_units, 0)) * 1.0 / si.total_units) ELSE 0 END), 0) AS revenue,
-           COALESCE(SUM((si.total_units - COALESCE(si.returned_total_units, 0)) * (${effectiveUnitCostSql})), 0) AS cost
+           COALESCE(SUM((si.total_units - COALESCE(si.returned_total_units, 0)) * (${effectiveUnitCostSql})), 0) AS cost,
+           SUM(CASE WHEN (${effectiveUnitCostSql}) > 0 THEN 1 ELSE 0 END) AS costedLines
          FROM sale_items si
          INNER JOIN sales s ON s.id = si.sale_id
          LEFT JOIN items i ON i.id = si.item_id
@@ -2061,6 +2290,7 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
           cost,
           grossProfit: profit,
           marginPercent: rev > 0 ? Number(((profit / rev) * 100).toFixed(1)) : 0,
+          hasReliableCost: Number(r.costedLines || 0) > 0,
         };
       });
 
@@ -2069,7 +2299,8 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
         `SELECT
            strftime('%Y-%m', s.invoice_date) AS label,
            COALESCE(SUM(CASE WHEN si.total_units > 0 THEN si.taxable_amount * ((si.total_units - COALESCE(si.returned_total_units, 0)) * 1.0 / si.total_units) ELSE 0 END), 0) AS revenue,
-           COALESCE(SUM((si.total_units - COALESCE(si.returned_total_units, 0)) * (${effectiveUnitCostSql})), 0) AS cost
+           COALESCE(SUM((si.total_units - COALESCE(si.returned_total_units, 0)) * (${effectiveUnitCostSql})), 0) AS cost,
+           SUM(CASE WHEN (${effectiveUnitCostSql}) > 0 THEN 1 ELSE 0 END) AS costedLines
          FROM sale_items si
          INNER JOIN sales s ON s.id = si.sale_id
          LEFT JOIN items i ON i.id = si.item_id
@@ -2090,6 +2321,7 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
           cost,
           grossProfit: profit,
           marginPercent: rev > 0 ? Number(((profit / rev) * 100).toFixed(1)) : 0,
+          hasReliableCost: Number(r.costedLines || 0) > 0,
         };
       });
 
@@ -2166,7 +2398,7 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
         };
       });
 
-    // E. 8 Additional Dashboard Sections
+    // E. Operational Dashboard Sections
     // 1. Top 10 Selling Items (within period)
     const topSellingItems = db
       .prepare(
@@ -2178,10 +2410,11 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
            SUM(si.total_units - COALESCE(si.returned_total_units, 0)) AS unitsSold,
            COUNT(DISTINCT s.id) AS invoiceCount,
            COALESCE(SUM(CASE WHEN si.total_units > 0 THEN si.taxable_amount * ((si.total_units - COALESCE(si.returned_total_units, 0)) * 1.0 / si.total_units) ELSE 0 END), 0) AS netRevenue,
-           COALESCE(SUM((si.total_units - COALESCE(si.returned_total_units, 0)) * COALESCE(si.cost_price_per_unit, 0)), 0) AS totalCost
+           COALESCE(SUM((si.total_units - COALESCE(si.returned_total_units, 0)) * (${effectiveUnitCostSql})), 0) AS totalCost
          FROM sale_items si
          INNER JOIN sales s ON s.id = si.sale_id
          LEFT JOIN items i ON i.id = si.item_id
+         LEFT JOIN inventory inv ON inv.id = si.inventory_id
          WHERE LOWER(s.status) = 'completed' AND date(s.invoice_date) BETWEEN date(?) AND date(?)
          GROUP BY si.item_id
          HAVING unitsSold > 0
@@ -2275,6 +2508,108 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
       )
       .all();
 
+    // 5 & 6. Recent Receipts & Recent Payments (from Cash Book + standalone Accounting Vouchers)
+    let recentReceipts: Array<Record<string, any>> = [];
+    let recentPayments: Array<Record<string, any>> = [];
+    try {
+      const cbReceipts = db
+        .prepare(
+          `SELECT
+             cb.id,
+             cb.voucher_number AS voucherNumber,
+             date(cb.voucher_date) AS voucherDate,
+             cb.head_account_name AS partyName,
+             cb.cash_bank_account_name AS modeLabel,
+             cb.category,
+             cb.receipt_amount AS amount,
+             cb.narration,
+             'cash-book-unified' AS sourceRoute
+           FROM cash_book_vouchers cb
+           WHERE cb.status = 'posted' AND cb.receipt_amount > 0
+           ORDER BY date(cb.voucher_date) DESC, cb.id DESC
+           LIMIT 10`
+        )
+        .all() as Array<Record<string, any>>;
+
+      const avReceipts = db
+        .prepare(
+          `SELECT
+             av.id,
+             av.voucher_number AS voucherNumber,
+             date(av.voucher_date) AS voucherDate,
+             COALESCE(
+               (SELECT avl.account_name FROM accounting_voucher_lines avl WHERE avl.voucher_id = av.id AND avl.credit_amount > 0 ORDER BY avl.line_order ASC LIMIT 1),
+               'Receipt Account'
+             ) AS partyName,
+             av.voucher_type AS modeLabel,
+             av.voucher_type AS category,
+             av.total_debit AS amount,
+             av.narration,
+             CASE WHEN av.voucher_type = 'BRV' THEN 'bank-receipt' ELSE 'receipt-voucher' END AS sourceRoute
+           FROM accounting_vouchers av
+           WHERE av.status = 'posted'
+             AND av.voucher_type IN ('CRV', 'BRV')
+             AND av.id NOT IN (SELECT COALESCE(accounting_voucher_id, 0) FROM cash_book_vouchers)
+           ORDER BY date(av.voucher_date) DESC, av.id DESC
+           LIMIT 10`
+        )
+        .all() as Array<Record<string, any>>;
+
+      recentReceipts = [...cbReceipts, ...avReceipts]
+        .sort((a, b) => String(b.voucherDate).localeCompare(String(a.voucherDate)) || Number(b.id) - Number(a.id))
+        .slice(0, 10);
+
+      const cbPayments = db
+        .prepare(
+          `SELECT
+             cb.id,
+             cb.voucher_number AS voucherNumber,
+             date(cb.voucher_date) AS voucherDate,
+             cb.head_account_name AS partyName,
+             cb.cash_bank_account_name AS modeLabel,
+             cb.category,
+             cb.payment_amount AS amount,
+             cb.narration,
+             'cash-book-unified' AS sourceRoute
+           FROM cash_book_vouchers cb
+           WHERE cb.status = 'posted' AND cb.payment_amount > 0
+           ORDER BY date(cb.voucher_date) DESC, cb.id DESC
+           LIMIT 10`
+        )
+        .all() as Array<Record<string, any>>;
+
+      const avPayments = db
+        .prepare(
+          `SELECT
+             av.id,
+             av.voucher_number AS voucherNumber,
+             date(av.voucher_date) AS voucherDate,
+             COALESCE(
+               (SELECT avl.account_name FROM accounting_voucher_lines avl WHERE avl.voucher_id = av.id AND avl.debit_amount > 0 ORDER BY avl.line_order ASC LIMIT 1),
+               'Payment Account'
+             ) AS partyName,
+             av.voucher_type AS modeLabel,
+             av.voucher_type AS category,
+             av.total_debit AS amount,
+             av.narration,
+             CASE WHEN av.voucher_type = 'BPV' THEN 'bank-payment' ELSE 'payment-voucher' END AS sourceRoute
+           FROM accounting_vouchers av
+           WHERE av.status = 'posted'
+             AND av.voucher_type IN ('CPV', 'BPV')
+             AND av.id NOT IN (SELECT COALESCE(accounting_voucher_id, 0) FROM cash_book_vouchers)
+           ORDER BY date(av.voucher_date) DESC, av.id DESC
+           LIMIT 10`
+        )
+        .all() as Array<Record<string, any>>;
+
+      recentPayments = [...cbPayments, ...avPayments]
+        .sort((a, b) => String(b.voucherDate).localeCompare(String(a.voucherDate)) || Number(b.id) - Number(a.id))
+        .slice(0, 10);
+    } catch {
+      recentReceipts = [];
+      recentPayments = [];
+    }
+
     // 7. Top Customers (within selected date range)
     const topCustomers = db
       .prepare(
@@ -2321,34 +2656,58 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
         startDate,
         endDate,
         todayIso,
+        yesterdayIso,
+        prevPeriodStart,
+        prevPeriodEnd,
         currentMonthPrefix,
       },
       summaryCards: {
         todaySales: Number((todaySalesRow?.total || 0).toFixed(2)),
         todaySalesCount: Number(todaySalesRow?.cnt || 0),
+        yesterdaySales: Number((yesterdaySalesRow?.total || 0).toFixed(2)),
+        yesterdaySalesCount: Number(yesterdaySalesRow?.cnt || 0),
         periodSales: Number((periodSalesRow?.total || 0).toFixed(2)),
         periodSalesCount: Number(periodSalesRow?.cnt || 0),
+        prevPeriodSales: Number((prevPeriodSalesRow?.total || 0).toFixed(2)),
+        prevPeriodSalesCount: Number(prevPeriodSalesRow?.cnt || 0),
         todayPurchases: Number((todayPurchasesRow?.total || 0).toFixed(2)),
         todayPurchasesCount: Number(todayPurchasesRow?.cnt || 0),
+        yesterdayPurchases: Number((yesterdayPurchasesRow?.total || 0).toFixed(2)),
+        yesterdayPurchasesCount: Number(yesterdayPurchasesRow?.cnt || 0),
         periodPurchases: Number((periodPurchasesRow?.total || 0).toFixed(2)),
         periodPurchasesCount: Number(periodPurchasesRow?.cnt || 0),
+        prevPeriodPurchases: Number((prevPeriodPurchasesRow?.total || 0).toFixed(2)),
+        prevPeriodPurchasesCount: Number(prevPeriodPurchasesRow?.cnt || 0),
         todayGrossProfit,
+        yesterdayGrossProfit,
+        yesterdayProfitReliable: Number(yesterdayProfitRow?.costedLines || 0) > 0,
         periodGrossProfit,
+        prevPeriodGrossProfit,
+        prevPeriodProfitReliable: Number(prevPeriodProfitRow?.costedLines || 0) > 0,
         periodNetRevenue: Number((periodProfitRow?.netRevenue || 0).toFixed(2)),
         periodCostOfGoods: Number((periodProfitRow?.totalCost || 0).toFixed(2)),
+        hasReliableCostData,
         monthlySales: Number((monthlySalesRow?.total || 0).toFixed(2)),
         monthlySalesCount: Number(monthlySalesRow?.cnt || 0),
         monthlyPurchases: Number((monthlyPurchasesRow?.total || 0).toFixed(2)),
         monthlyPurchasesCount: Number(monthlyPurchasesRow?.cnt || 0),
+        periodSalesReturns,
+        periodSalesReturnsCount,
         totalReceivables: Number((receivablesRow?.total || 0).toFixed(2)),
         receivablesCustomerCount: Number(receivablesRow?.cnt || 0),
         totalPayables: Number((payablesRow?.total || 0).toFixed(2)),
         payablesSupplierCount: Number(payablesRow?.cnt || 0),
         cashInHand: Number((cashRow?.total || 0).toFixed(2)),
         bankBalance: Number((bankRow?.total || 0).toFixed(2)),
+        totalStockValuationCost: Number((stockValuationRow?.totalCostValuation || 0).toFixed(2)),
+        totalStockValuationRetail: Number((stockValuationRow?.totalRetailValuation || 0).toFixed(2)),
+        activeBatchesCount: Number(stockValuationRow?.activeBatchesCount || 0),
         totalItems: Number(totalItemsRow?.cnt || 0),
-        lowStockItemsCount: lowStockList.length,
+        lowStockItemsCount: lowStockOnlyList.length,
+        lowAndOutStockCount: lowStockList.length,
+        outOfStockItemsCount: outOfStockList.length,
         nearExpiryItemsCount: nearExpiryList.length,
+        expiredItemsCount: expiredList.length,
       },
       salesGraph: {
         daily: dailySalesSeries,
@@ -2356,8 +2715,11 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
         monthly: monthlySalesSeries,
         yearly: yearlySalesSeries,
       },
+      townWiseSales,
       purchaseVsSales: purchaseVsSalesSeries,
+      salesVsReturns: salesVsReturnsSeries,
       profitAnalysis: {
+        hasReliableCostData,
         daily: dailyProfitSeries,
         monthly: monthlyProfitSeries,
         byAccount: accountProfitSeries,
@@ -2368,8 +2730,12 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
         slowMovingItems,
         recentSales,
         recentPurchases,
+        recentReceipts,
+        recentPayments,
         lowStockItems: lowStockList.slice(0, 15),
+        outOfStockItems: outOfStockList.slice(0, 15),
         nearExpiryItems: nearExpiryList.slice(0, 15),
+        expiredItems: expiredList.slice(0, 15),
         topCustomers,
         outstandingCustomers,
       },

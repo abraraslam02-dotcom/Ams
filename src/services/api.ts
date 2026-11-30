@@ -567,46 +567,77 @@ export const api = {
     }
 
     const cached = await offlineStorage.getCachedApiData<any>('dashboard_analytics');
-    const [items, accounts, batches, sales, purchases, cashBook] = await Promise.all([
+    const [items, accounts, batches, sales, purchases, cashBook, saleReturns] = await Promise.all([
       offlineStorage.getAll<any>('items'),
       offlineStorage.getAll<any>('accounts'),
       offlineStorage.getAll<any>('inventory'),
       offlineStorage.getAll<any>('sales'),
       offlineStorage.getAll<any>('purchases'),
       offlineStorage.getAll<any>('cash_book'),
+      offlineStorage.getAll<any>('sale_returns'),
     ]);
 
     const today = getPakistanDateISO();
-    const start = params?.startDate || today;
+    const currentMonthPrefix = today.slice(0, 7);
+    const start = params?.startDate || `${currentMonthPrefix}-01`;
     const end = params?.endDate || today;
 
-    const completedSales = sales.filter(
-      (s) =>
-        (s.status === 'completed' || s.status === 'Completed' || !s.status) &&
-        String(s.invoice_date || today) >= start &&
-        String(s.invoice_date || today) <= end
+    const addDaysLocal = (iso: string, days: number) => {
+      const [y, m, d] = iso.split('-').map(Number);
+      const dt = new Date(Date.UTC(y || 2026, (m || 1) - 1, d || 1));
+      dt.setUTCDate(dt.getUTCDate() + days);
+      return dt.toISOString().slice(0, 10);
+    };
+    const yesterday = addDaysLocal(today, -1);
+    const nearExpiryCutoff = addDaysLocal(today, 90);
+
+    const isCompleted = (status: any) => {
+      const st = String(status || 'completed').toLowerCase();
+      return st === 'completed' || st === 'posted';
+    };
+
+    const allCompletedSales = sales.filter((s) => isCompleted(s.status));
+    const allCompletedPurchases = purchases.filter((p) => isCompleted(p.status));
+    const allCompletedReturns = saleReturns.filter((r) => isCompleted(r.status));
+
+    const periodSalesList = allCompletedSales.filter((s) => {
+      const d = String(s.invoice_date || today).slice(0, 10);
+      return d >= start && d <= end;
+    });
+    const todaySalesList = allCompletedSales.filter(
+      (s) => String(s.invoice_date || '').slice(0, 10) === today
     );
-    const completedPurchases = purchases.filter(
-      (p) =>
-        (p.status === 'completed' || p.status === 'Completed' || !p.status) &&
-        String(p.bill_date || today) >= start &&
-        String(p.bill_date || today) <= end
+    const yesterdaySalesList = allCompletedSales.filter(
+      (s) => String(s.invoice_date || '').slice(0, 10) === yesterday
     );
 
-    const periodSalesTotal = round2Local(
-      completedSales.reduce((s, r) => s + Number(r.net_total || 0), 0)
+    const periodPurchasesList = allCompletedPurchases.filter((p) => {
+      const d = String(p.bill_date || today).slice(0, 10);
+      return d >= start && d <= end;
+    });
+    const todayPurchasesList = allCompletedPurchases.filter(
+      (p) => String(p.bill_date || '').slice(0, 10) === today
     );
-    const periodPurchasesTotal = round2Local(
-      completedPurchases.reduce((s, r) => s + Number(r.total_payable || r.net_total || 0), 0)
+    const yesterdayPurchasesList = allCompletedPurchases.filter(
+      (p) => String(p.bill_date || '').slice(0, 10) === yesterday
     );
 
-    const cashAccs = accounts.filter((a) => a.account_group === 'Cash in Hand');
-    const bankAccs = accounts.filter((a) => a.account_group === 'Bank');
-    const custAccs = accounts.filter(
-      (a) => a.account_group === 'Customer' || a.account_group === 'Customer & Supplier'
+    const sumSales = (arr: any[]) =>
+      round2Local(arr.reduce((s, r) => s + Number(r.net_total || 0), 0));
+    const sumPurchases = (arr: any[]) =>
+      round2Local(arr.reduce((s, r) => s + Number(r.net_total || r.total_payable || 0), 0));
+
+    const cashAccs = accounts.filter(
+      (a) => a.account_group === 'Cash in Hand' || a.account_code === '1010'
     );
-    const supAccs = accounts.filter(
-      (a) => a.account_group === 'Supplier' || a.account_group === 'Customer & Supplier'
+    const bankAccs = accounts.filter(
+      (a) => a.account_group === 'Bank' || a.account_group === 'Bank Accounts'
+    );
+    const custAccs = accounts.filter((a) =>
+      ['Customer', 'Customers', 'Customer & Supplier'].includes(String(a.account_group || ''))
+    );
+    const supAccs = accounts.filter((a) =>
+      ['Supplier', 'Suppliers', 'Customer & Supplier'].includes(String(a.account_group || ''))
     );
 
     const cashInHand = round2Local(
@@ -631,43 +662,146 @@ export const api = {
     );
     const customerReceivable = round2Local(
       custAccs.reduce(
-        (s, a) => s + (a.current_balance_type === 'Debit' ? Number(a.current_balance || 0) : 0),
+        (s, a) =>
+          s +
+          (['Debit', 'Dr'].includes(String(a.current_balance_type || ''))
+            ? Number(a.current_balance || 0)
+            : 0),
         0
       )
     );
     const supplierPayable = round2Local(
       supAccs.reduce(
-        (s, a) => s + (a.current_balance_type === 'Credit' ? Number(a.current_balance || 0) : 0),
+        (s, a) =>
+          s +
+          (['Credit', 'Cr'].includes(String(a.current_balance_type || ''))
+            ? Number(a.current_balance || 0)
+            : 0),
         0
       )
     );
 
     const stockValuationCost = round2Local(
       batches.reduce(
-        (s, b) =>
-          s + Math.max(0, Number(b.current_pack_qty || 0)) * Number(b.pack_cost || 0),
+        (s, b) => s + Math.max(0, Number(b.current_pack_qty || 0)) * Number(b.pack_cost || 0),
         0
       )
     );
     const stockValuationRetail = round2Local(
       batches.reduce(
         (s, b) =>
-          s + Math.max(0, Number(b.current_pack_qty || 0)) * Number(b.pack_retail || b.retail_price || 0),
+          s +
+          Math.max(0, Number(b.current_pack_qty || 0)) *
+            Number(b.pack_retail || b.retail_price || 0),
         0
       )
     );
 
-    const periodExpenses = round2Local(
-      cashBook
-        .filter(
-          (cb) =>
-            cb.status !== 'cancelled' &&
-            (cb.transaction_type === 'Expense' || cb.category === 'shop_expense') &&
-            String(cb.voucher_date || today) >= start &&
-            String(cb.voucher_date || today) <= end
-        )
-        .reduce((s, cb) => s + Number(cb.payment_amount || 0), 0)
+    const activeItems = items.filter((i) => String(i.status || 'Active').toLowerCase() === 'active');
+    const stockByItemMap = new Map<number, number>();
+    batches.forEach((b) => {
+      if (String(b.status || '') !== 'expired') {
+        const cur = stockByItemMap.get(Number(b.item_id)) || 0;
+        stockByItemMap.set(Number(b.item_id), cur + Number(b.total_stock_units || 0));
+      }
+    });
+
+    const outOfStockItems = activeItems.filter((i) => (stockByItemMap.get(Number(i.id)) || 0) <= 0);
+    const lowStockOnlyItems = activeItems.filter((i) => {
+      const stk = stockByItemMap.get(Number(i.id)) || 0;
+      const min = Number(i.minimum_stock || 0) > 0 ? Number(i.minimum_stock) : 10;
+      return stk > 0 && stk <= min;
+    });
+    const nearExpiryBatches = batches.filter(
+      (b) =>
+        Number(b.total_stock_units || 0) > 0 &&
+        b.expiry_date &&
+        String(b.expiry_date).slice(0, 10) >= today &&
+        String(b.expiry_date).slice(0, 10) <= nearExpiryCutoff
     );
+    const expiredBatches = batches.filter(
+      (b) =>
+        Number(b.total_stock_units || 0) > 0 &&
+        (String(b.status || '') === 'expired' ||
+          (b.expiry_date && String(b.expiry_date).slice(0, 10) < today))
+    );
+
+    const accountMap = new Map(accounts.map((a) => [Number(a.id), a]));
+    const townMap = new Map<string, { townName: string; invoiceCount: number; totalSales: number }>();
+    periodSalesList.forEach((s) => {
+      const acc = accountMap.get(Number(s.customer_account_id));
+      const town =
+        String(s.town_name || acc?.town_name || acc?.city || '').trim() || 'Unspecified Town';
+      const entry = townMap.get(town) || { townName: town, invoiceCount: 0, totalSales: 0 };
+      entry.invoiceCount += 1;
+      entry.totalSales = round2Local(entry.totalSales + Number(s.net_total || 0));
+      townMap.set(town, entry);
+    });
+
+    const monthlySalesMap = new Map<string, { label: string; sales: number; count: number }>();
+    allCompletedSales.forEach((s) => {
+      const m = String(s.invoice_date || today).slice(0, 7);
+      const cur = monthlySalesMap.get(m) || { label: m, sales: 0, count: 0 };
+      cur.sales = round2Local(cur.sales + Number(s.net_total || 0));
+      cur.count += 1;
+      monthlySalesMap.set(m, cur);
+    });
+    const monthlyReturnsMap = new Map<string, { returns: number; count: number }>();
+    allCompletedReturns.forEach((r) => {
+      const m = String(r.return_date || today).slice(0, 7);
+      const cur = monthlyReturnsMap.get(m) || { returns: 0, count: 0 };
+      cur.returns = round2Local(cur.returns + Number(r.total_refund_amount || 0));
+      cur.count += 1;
+      monthlyReturnsMap.set(m, cur);
+    });
+    const monthKeys = Array.from(
+      new Set([...monthlySalesMap.keys(), ...monthlyReturnsMap.keys()])
+    )
+      .sort()
+      .slice(-12);
+
+    const salesVsReturnsSeries = monthKeys.map((m) => {
+      const s = monthlySalesMap.get(m)?.sales || 0;
+      const ret = monthlyReturnsMap.get(m)?.returns || 0;
+      return {
+        label: m,
+        sales: s,
+        returns: ret,
+        netSales: round2Local(s - ret),
+        salesCount: monthlySalesMap.get(m)?.count || 0,
+        returnsCount: monthlyReturnsMap.get(m)?.count || 0,
+      };
+    });
+
+    const cbPosted = cashBook.filter((cb) => cb.status !== 'cancelled');
+    const recentReceipts = cbPosted
+      .filter((cb) => Number(cb.receipt_amount || 0) > 0)
+      .slice(0, 10)
+      .map((cb) => ({
+        id: cb.id,
+        voucherNumber: cb.voucher_number,
+        voucherDate: String(cb.voucher_date || today).slice(0, 10),
+        partyName: cb.head_account_name || 'Customer',
+        modeLabel: cb.cash_bank_account_name || 'Cash',
+        category: cb.category,
+        amount: Number(cb.receipt_amount || 0),
+        narration: cb.narration || '',
+        sourceRoute: 'cash-book-unified',
+      }));
+    const recentPayments = cbPosted
+      .filter((cb) => Number(cb.payment_amount || 0) > 0)
+      .slice(0, 10)
+      .map((cb) => ({
+        id: cb.id,
+        voucherNumber: cb.voucher_number,
+        voucherDate: String(cb.voucher_date || today).slice(0, 10),
+        partyName: cb.head_account_name || 'Supplier',
+        modeLabel: cb.cash_bank_account_name || 'Cash',
+        category: cb.category,
+        amount: Number(cb.payment_amount || 0),
+        narration: cb.narration || '',
+        sourceRoute: 'cash-book-unified',
+      }));
 
     if (cached && cached.success) {
       return {
@@ -675,60 +809,128 @@ export const api = {
         offline: true,
         summaryCards: {
           ...(cached.summaryCards || {}),
-          todaySales: periodSalesTotal || cached.summaryCards?.todaySales || 0,
-          todayInvoicesCount: completedSales.length || cached.summaryCards?.todayInvoicesCount || 0,
-          todayPurchases: periodPurchasesTotal || cached.summaryCards?.todayPurchases || 0,
-          todayPurchaseBillsCount:
-            completedPurchases.length || cached.summaryCards?.todayPurchaseBillsCount || 0,
+          todaySales: sumSales(todaySalesList) || cached.summaryCards?.todaySales || 0,
+          todaySalesCount: todaySalesList.length || cached.summaryCards?.todaySalesCount || 0,
+          periodSales: sumSales(periodSalesList) || cached.summaryCards?.periodSales || 0,
+          periodSalesCount: periodSalesList.length || cached.summaryCards?.periodSalesCount || 0,
+          todayPurchases:
+            sumPurchases(todayPurchasesList) || cached.summaryCards?.todayPurchases || 0,
+          todayPurchasesCount:
+            todayPurchasesList.length || cached.summaryCards?.todayPurchasesCount || 0,
+          periodPurchases:
+            sumPurchases(periodPurchasesList) || cached.summaryCards?.periodPurchases || 0,
           cashInHand: cashInHand || cached.summaryCards?.cashInHand || 0,
           bankBalance: bankBalance || cached.summaryCards?.bankBalance || 0,
-          customerReceivables: customerReceivable || cached.summaryCards?.customerReceivables || 0,
-          supplierPayables: supplierPayable || cached.summaryCards?.supplierPayables || 0,
-          totalItems: items.length || cached.summaryCards?.totalItems || 0,
-          stockValueCost: stockValuationCost || cached.summaryCards?.stockValueCost || 0,
-          stockValueRetail: stockValuationRetail || cached.summaryCards?.stockValueRetail || 0,
-          todayExpenses: periodExpenses || cached.summaryCards?.todayExpenses || 0,
+          totalReceivables: customerReceivable || cached.summaryCards?.totalReceivables || 0,
+          totalPayables: supplierPayable || cached.summaryCards?.totalPayables || 0,
+          totalItems: activeItems.length || cached.summaryCards?.totalItems || 0,
+          totalStockValuationCost:
+            stockValuationCost || cached.summaryCards?.totalStockValuationCost || 0,
+          totalStockValuationRetail:
+            stockValuationRetail || cached.summaryCards?.totalStockValuationRetail || 0,
         },
-        recentSales: sales.slice(0, 10),
-        recentPurchases: purchases.slice(0, 10),
       };
     }
 
     return {
       success: true,
       offline: true,
-      period: { startDate: start, endDate: end },
+      filters: {
+        startDate: start,
+        endDate: end,
+        todayIso: today,
+        yesterdayIso: yesterday,
+        currentMonthPrefix,
+      },
       summaryCards: {
-        todaySales: periodSalesTotal,
-        todayInvoicesCount: completedSales.length,
-        todayPurchases: periodPurchasesTotal,
-        todayPurchaseBillsCount: completedPurchases.length,
-        todaySalesReturns: 0,
-        todayPurchaseReturns: 0,
-        todayExpenses: periodExpenses,
-        estimatedNetProfit: round2Local(periodSalesTotal * 0.15 - periodExpenses),
+        todaySales: sumSales(todaySalesList),
+        todaySalesCount: todaySalesList.length,
+        yesterdaySales: sumSales(yesterdaySalesList),
+        yesterdaySalesCount: yesterdaySalesList.length,
+        periodSales: sumSales(periodSalesList),
+        periodSalesCount: periodSalesList.length,
+        todayPurchases: sumPurchases(todayPurchasesList),
+        todayPurchasesCount: todayPurchasesList.length,
+        yesterdayPurchases: sumPurchases(yesterdayPurchasesList),
+        yesterdayPurchasesCount: yesterdayPurchasesList.length,
+        periodPurchases: sumPurchases(periodPurchasesList),
+        periodPurchasesCount: periodPurchasesList.length,
+        todayGrossProfit: 0,
+        periodGrossProfit: 0,
+        periodNetRevenue: sumSales(periodSalesList),
+        periodCostOfGoods: 0,
+        hasReliableCostData: false,
+        monthlySales: monthlySalesMap.get(currentMonthPrefix)?.sales || 0,
+        monthlySalesCount: monthlySalesMap.get(currentMonthPrefix)?.count || 0,
+        monthlyPurchases: 0,
+        monthlyPurchasesCount: 0,
+        totalReceivables: customerReceivable,
+        receivablesCustomerCount: custAccs.filter((a) => Number(a.current_balance || 0) > 0).length,
+        totalPayables: supplierPayable,
+        payablesSupplierCount: supAccs.filter((a) => Number(a.current_balance || 0) > 0).length,
         cashInHand,
         bankBalance,
-        customerReceivables: customerReceivable,
-        supplierPayables: supplierPayable,
-        totalItems: items.length,
-        activeBatchesCount: batches.length,
-        lowStockCount: items.filter((i) => Number(i.opening_stock || 0) <= Number(i.reorder_level || 10)).length,
-        nearExpiryCount: 0,
-        expiredCount: 0,
-        stockValueCost: stockValuationCost,
-        stockValueRetail: stockValuationRetail,
+        totalStockValuationCost: stockValuationCost,
+        totalStockValuationRetail: stockValuationRetail,
+        activeBatchesCount: batches.filter((b) => Number(b.current_pack_qty || 0) > 0).length,
+        totalItems: activeItems.length,
+        lowStockItemsCount: lowStockOnlyItems.length,
+        outOfStockItemsCount: outOfStockItems.length,
+        nearExpiryItemsCount: nearExpiryBatches.length,
+        expiredItemsCount: expiredBatches.length,
       },
-      charts: {
-        dailySalesTrend: [{ date: today, sales: periodSalesTotal, purchases: periodPurchasesTotal }],
+      salesGraph: {
+        daily: [],
+        weekly: [],
+        monthly: monthKeys
+          .map((m) => monthlySalesMap.get(m))
+          .filter(Boolean) as Array<{ label: string; sales: number; count: number }>,
+        yearly: [],
+      },
+      townWiseSales: Array.from(townMap.values())
+        .sort((a, b) => b.totalSales - a.totalSales)
+        .slice(0, 12),
+      purchaseVsSales: [],
+      salesVsReturns: salesVsReturnsSeries,
+      profitAnalysis: {
+        hasReliableCostData: false,
+        daily: [],
+        monthly: [],
+        byAccount: [],
+        byItem: [],
+      },
+      tables: {
         topSellingItems: [],
-        salesByCategory: [],
-        paymentModeBreakdown: [],
+        slowMovingItems: [],
+        recentSales: allCompletedSales.slice(0, 10).map((s) => ({
+          id: s.id,
+          invoiceNumber: s.invoice_number,
+          invoiceDate: String(s.invoice_date || today).slice(0, 10),
+          customerName: s.customer_name || 'Walk-in Customer',
+          paymentType: s.payment_mode,
+          netTotal: Number(s.net_total || 0),
+          paidAmount: Number(s.paid_amount || 0),
+          status: s.status,
+        })),
+        recentPurchases: allCompletedPurchases.slice(0, 10).map((p) => ({
+          id: p.id,
+          billNumber: p.bill_number,
+          billDate: String(p.bill_date || today).slice(0, 10),
+          supplierName: p.supplier_name || 'Supplier',
+          paymentMode: p.payment_mode,
+          netTotal: Number(p.net_total || 0),
+          paidAmount: Number(p.paid_amount || 0),
+          status: p.status,
+        })),
+        recentReceipts,
+        recentPayments,
+        lowStockItems: lowStockOnlyItems.slice(0, 15),
+        outOfStockItems: outOfStockItems.slice(0, 15),
+        nearExpiryItems: nearExpiryBatches.slice(0, 15),
+        expiredItems: expiredBatches.slice(0, 15),
+        topCustomers: [],
+        outstandingCustomers: [],
       },
-      recentSales: sales.slice(0, 10),
-      recentPurchases: purchases.slice(0, 10),
-      lowStockItems: [],
-      nearExpiryBatches: [],
     };
   },
 
