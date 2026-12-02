@@ -215,7 +215,8 @@ export type NavTabId =
   | 'payroll-payments'
   | 'payroll-advances-loans'
   | 'payroll-slips'
-  | 'payroll-reports';
+  | 'payroll-reports'
+  | 'committee-management';
 
 interface SidebarProps {
   activeTab: NavTabId;
@@ -612,6 +613,7 @@ const MENU: MenuNode[] = [
     children: [
       { id: 'cash-book-unified', label: 'Cash Book', badge: 'LIVE' },
       { id: 'local-udhar-register', label: 'Local Udhar Register', badge: 'UDHAR' },
+      { id: 'committee-management', label: 'Committee (BC) Management', badge: 'BC' },
       { id: 'bank-ledger', label: 'Bank Book' },
       { id: 'financial-income', label: 'Income' },
       { id: 'expense-entry', label: 'Expenses' },

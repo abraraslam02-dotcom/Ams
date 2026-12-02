@@ -18,7 +18,7 @@ import {
   SalesPaymentMode,
   SalesPriceHistoryEntry,
 } from '../../types/sales';
-import { formatPKR, formatAppDate, getPakistanDateISO } from '../../utils/formatters';
+import { formatPKR, formatAppDate, getPakistanDateISO, getPakistanDateParts } from '../../utils/formatters';
 import {
   calculateLineTax,
   calculateSequentialLineDiscount,
@@ -381,9 +381,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const [editingSaleStatus, setEditingSaleStatus] = useState<string | null>(null);
   const [invoiceDate, setInvoiceDate] = useState<string>(getPakistanDateISO());
   const [invoiceNumber, setInvoiceNumber] = useState<string>(() => {
-    const d = new Date();
+    const pk = getPakistanDateParts();
     const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
-    return `SI-001-${String(d.getDate()).padStart(2, '0')}-${months[d.getMonth()]}-${d.getFullYear()}`;
+    return `SI-001-${String(pk.day).padStart(2, '0')}-${months[pk.month - 1] || 'JAN'}-${pk.year}`;
   });
   const [customerAccountId, setCustomerAccountId] = useState<number>(0);
   const [customerSearchText, setCustomerSearchText] = useState<string>('');
@@ -885,27 +885,28 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         return;
       }
 
-      // Restore draft from localStorage if present with at least one active item and not resuming a specific DB invoice
+      // Restore unsaved same-day draft from localStorage if present with at least one active item and not resuming a specific DB invoice
+      const todayIso = getPakistanDateISO();
       const savedDraftRaw = localStorage.getItem(ACTIVE_DRAFT_STORAGE_KEY);
       if (savedDraftRaw) {
         try {
           const parsed = JSON.parse(savedDraftRaw);
-          if (
-            parsed &&
+          const draftDate = String(parsed?.savedDate || parsed?.invoiceDate || '').trim();
+          const isStaleOrDbBacked =
+            !parsed ||
+            Boolean(parsed.editingSaleId) ||
+            draftDate !== todayIso ||
+            String(parsed.invoiceDate || '').trim() !== todayIso;
+          if (isStaleOrDbBacked) {
+            localStorage.removeItem(ACTIVE_DRAFT_STORAGE_KEY);
+          } else if (
             Array.isArray(parsed.rows) &&
             parsed.rows.some((r: any) => r && r.item_id !== null && Number(r.item_id) > 0)
           ) {
-            setEditingSaleId(parsed.editingSaleId || null);
-            setEditingSaleStatus(parsed.editingSaleStatus || null);
-            const isCompletedEdit =
-              Boolean(parsed.editingSaleId) &&
-              String(parsed.editingSaleStatus || '').trim().toLowerCase() === 'completed';
-            setInvoiceNumber(
-              isCompletedEdit
-                ? parsed.invoiceNumber || nextNumRes.nextInvoiceNumber
-                : nextNumRes.nextInvoiceNumber
-            );
-            setInvoiceDate(parsed.invoiceDate || getPakistanDateISO());
+            setEditingSaleId(null);
+            setEditingSaleStatus(null);
+            setInvoiceNumber(nextNumRes.nextInvoiceNumber);
+            setInvoiceDate(todayIso);
             setCustomerAccountId(Number(parsed.customerAccountId || 0));
             setBuyerName(String(parsed.buyerName || ''));
             setSalesmanId(parsed.salesmanId || (activeSalesmen[0]?.id ?? null));
@@ -1337,12 +1338,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRowIndex, selectedRowItemId, selectedRowVariantId, selectedRowItemCode, customerAccountId]);
 
-  // Automatically update next read-only invoice number when invoiceDate or invoiceType changes on a new or held/draft invoice
+  // Automatically update next read-only invoice number when invoiceDate or invoiceType changes ONLY for unsaved new invoices
   useEffect(() => {
-    const isCompletedEdit =
-      Boolean(editingSaleId) &&
-      String(editingSaleStatus || '').trim().toLowerCase() === 'completed';
-    if (isCompletedEdit) return;
+    if (editingSaleId) return;
     let active = true;
     api
       .getNextSalesNumbers(invoiceDate)
@@ -1357,20 +1355,21 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     };
   }, [invoiceDate, invoiceType, editingSaleId, editingSaleStatus]);
 
-  // Persist active invoice state to localStorage so changing menus never loses entered items
+  // Persist unsaved active invoice draft to localStorage so changing menus never loses entered items
   useEffect(() => {
     const validItemCount = rows.filter((r) => r.item_id !== null).length;
     if (onDraftItemsStateChange) {
       onDraftItemsStateChange(validItemCount > 0);
     }
     if (!draftRestoredRef.current) return;
-    if (validItemCount === 0 && !editingSaleId) {
+    if (editingSaleId || validItemCount === 0) {
       localStorage.removeItem(ACTIVE_DRAFT_STORAGE_KEY);
       return;
     }
     const payload = {
-      editingSaleId,
-      editingSaleStatus,
+      savedDate: getPakistanDateISO(),
+      editingSaleId: null,
+      editingSaleStatus: null,
       invoiceNumber,
       invoiceDate,
       customerAccountId,
@@ -1445,16 +1444,14 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         setEditingSaleId(invId);
         setEditingSaleStatus(loadedStatus);
         setInvoiceDate(loadedDate);
-        if (
-          isHeldStatus(loadedStatus) ||
-          /^(HLD|HOLD|DRF|DRAFT)-/i.test(String(inv.invoice_number || '').trim())
-        ) {
+        const existingRefNo = String(inv.invoice_number || '').trim();
+        if (existingRefNo) {
+          setInvoiceNumber(existingRefNo);
+        } else {
           const nextNum = await api
             .getNextSalesNumbers(loadedDate)
-            .catch(() => ({ nextInvoiceNumber: String(inv.invoice_number || '') }));
-          setInvoiceNumber(nextNum.nextInvoiceNumber || String(inv.invoice_number || ''));
-        } else {
-          setInvoiceNumber(String(inv.invoice_number || ''));
+            .catch(() => ({ nextInvoiceNumber: '' }));
+          setInvoiceNumber(nextNum.nextInvoiceNumber || '');
         }
         setCustomerAccountId(Number(inv.customer_account_id || 0));
         setCustomerSearchText('');
@@ -3952,10 +3949,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
   // Reset Invoice to Blank
   const resetToNewInvoice = async () => {
+    const todayIso = getPakistanDateISO();
     localStorage.removeItem(ACTIVE_DRAFT_STORAGE_KEY);
     editingSaleIdRef.current = null;
     setEditingSaleId(null);
     setEditingSaleStatus(null);
+    setInvoiceDate(todayIso);
     setCustomerAccountId(0);
     setCustomerSearchText('');
     setBuyerName('');
@@ -3997,7 +3996,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     setShowSalesSmsModal(false);
     setSalesSmsText('');
     try {
-      const nextNums = await api.getNextSalesNumbers(invoiceDate);
+      const nextNums = await api.getNextSalesNumbers(todayIso);
       setInvoiceNumber(nextNums.nextInvoiceNumber);
       await loadReferenceData();
     } catch {

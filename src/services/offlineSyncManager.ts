@@ -99,14 +99,14 @@ class OfflineSyncManager {
   private operatingMode: 'ONLINE' | 'OFFLINE' = (() => {
     try {
       if (typeof window !== 'undefined') {
-        return window.localStorage.getItem('ams_system_operating_mode') === 'OFFLINE'
-          ? 'OFFLINE'
-          : 'ONLINE';
+        return window.localStorage.getItem('ams_system_operating_mode') === 'ONLINE'
+          ? 'ONLINE'
+          : 'OFFLINE';
       }
     } catch {
       // ignore storage access issues
     }
-    return 'ONLINE';
+    return 'OFFLINE';
   })();
   private syncStatus: SyncStatusType = 'synced';
   private pendingCount = 0;
@@ -560,11 +560,24 @@ class OfflineSyncManager {
     }
 
     const localById = new Map<number, any>();
+    const localByUuid = new Map<string, any>();
+    const localByNatKey = new Map<string, any>();
+    const getNaturalKey = (r: any): string => {
+      if (storeName === 'items' && r?.item_code) return `item:${String(r.item_code).trim().toLowerCase()}`;
+      if (storeName === 'accounts' && r?.account_code) return `acc:${String(r.account_code).trim().toLowerCase()}`;
+      if (storeName === 'salesmen' && r?.salesman_code) return `sm:${String(r.salesman_code).trim().toLowerCase()}`;
+      return '';
+    };
     for (const loc of localRows) {
       const id = Number(loc?.id);
       if (!Number.isNaN(id) && id > 0) {
         localById.set(id, loc);
       }
+      if (loc?.record_uuid) {
+        localByUuid.set(String(loc.record_uuid).trim(), loc);
+      }
+      const nk = getNaturalKey(loc);
+      if (nk) localByNatKey.set(nk, loc);
     }
 
     const toUpsert: any[] = [];
@@ -583,7 +596,12 @@ class OfflineSyncManager {
         continue;
       }
 
-      const existing = localById.get(id);
+      const remoteUuid = remote?.record_uuid ? String(remote.record_uuid).trim() : '';
+      const remoteNk = getNaturalKey(remote);
+      const existing =
+        (remoteUuid ? localByUuid.get(remoteUuid) : undefined) ||
+        (remoteNk ? localByNatKey.get(remoteNk) : undefined) ||
+        localById.get(id);
       if (existing) {
         if (isUnsyncedRecordStatus(existing.sync_status)) {
           continue;
@@ -933,7 +951,7 @@ class OfflineSyncManager {
 
               await offlineStorage.updateSyncItemStatus(
                 resItem.client_tx_id,
-                resItem.status === 'synced' ? 'synced' : nextStatus,
+                nextStatus,
                 {
                   server_id: resItem.server_id,
                   server_invoice_number: resItem.invoice_number,

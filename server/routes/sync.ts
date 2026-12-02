@@ -28,7 +28,6 @@ import {
   hydrateSqliteFromCloudRecords,
   pullFromCloudPersistenceIfNewer,
   recordCloudMutationCommittedInRoute,
-  syncDatabaseToCloudSQL,
   type CloudSyncResponseMeta,
 } from '../services/cloudPersistenceService.ts';
 
@@ -128,6 +127,9 @@ function ensureSyncTables() {
       table_name TEXT NOT NULL,
       record_id TEXT NOT NULL,
       client_tx_id TEXT,
+      record_uuid TEXT,
+      natural_key TEXT,
+      sync_session_id TEXT,
       deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -145,40 +147,22 @@ function ensureSyncTables() {
         // column already exists
       }
     };
+    safeAddColumn('sync_tombstones', 'record_uuid TEXT');
+    safeAddColumn('sync_tombstones', 'natural_key TEXT');
+    safeAddColumn('sync_tombstones', 'sync_session_id TEXT');
     safeAddColumn('sales', 'client_request_id TEXT');
     safeAddColumn('purchases', 'client_request_id TEXT');
     safeAddColumn('cash_book_vouchers', 'client_tx_id TEXT');
     safeAddColumn('sale_returns', 'client_tx_id TEXT');
     safeAddColumn('purchase_returns', 'client_tx_id TEXT');
 
-    // Create AFTER DELETE triggers so any hard delete in SQLite records a tombstone for offline clients
-    const triggerSpecs: Array<{ table: string; txCol?: string }> = [
-      { table: 'items' },
-      { table: 'accounts' },
-      { table: 'inventory' },
-      { table: 'sales', txCol: 'client_request_id' },
-      { table: 'purchases', txCol: 'client_request_id' },
-      { table: 'cash_book_vouchers', txCol: 'client_tx_id' },
-      { table: 'sale_returns', txCol: 'client_tx_id' },
-      { table: 'purchase_returns', txCol: 'client_tx_id' },
-      { table: 'salesmen' },
-      { table: 'users' },
-    ];
-
-    for (const spec of triggerSpecs) {
-      try {
-        const txExpr = spec.txCol ? `OLD.${spec.txCol}` : 'NULL';
-        db.exec(`
-          CREATE TRIGGER IF NOT EXISTS trg_sync_tombstone_${spec.table}_del
-          AFTER DELETE ON "${spec.table}"
-          BEGIN
-            INSERT INTO sync_tombstones (table_name, record_id, client_tx_id, deleted_at)
-            VALUES ('${spec.table}', CAST(OLD.id AS TEXT), ${txExpr}, CURRENT_TIMESTAMP);
-          END;
-        `);
-      } catch {
-        // ignore if table does not exist yet
-      }
+    try {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_sync_tombstones_uuid ON sync_tombstones(table_name, record_uuid);
+        CREATE INDEX IF NOT EXISTS idx_sync_tombstones_natkey ON sync_tombstones(table_name, natural_key);
+      `);
+    } catch {
+      // ignore index error
     }
 
     syncTablesInitialized = true;
@@ -867,7 +851,13 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
             continue;
           }
 
-          const targetStatus = action === 'HOLD_SALE' ? 'held' : payload.status || 'completed';
+          const rawSyncStatus = String(payload.status || '').trim().toLowerCase();
+          const targetStatus =
+            action === 'HOLD_SALE'
+              ? rawSyncStatus === 'draft' || rawSyncStatus === 'pending'
+                ? 'draft'
+                : 'held'
+              : payload.status || 'completed';
           const rawSaleItems = Array.isArray(payload.items)
             ? payload.items
             : Array.isArray(payload.lines)
@@ -910,11 +900,32 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
             invoice_number: finalInvNo,
           });
         } else if (action === 'UPDATE_SALE') {
-          const targetId = Number(payload.id || item.local_id);
-          if (!targetId || Number.isNaN(targetId)) {
-            throw new Error('Valid numeric sale ID is required for UPDATE_SALE');
+          const incomingUuid = String(payload.record_uuid || payload.client_request_id || '').trim();
+          const incomingInvNo = String(payload.invoice_number || '').trim();
+          let existingSaleRow =
+            (incomingUuid
+              ? (db
+                  .prepare(
+                    'SELECT id, invoice_number, status, created_at, updated_at FROM sales WHERE record_uuid = ? OR client_request_id = ? LIMIT 1'
+                  )
+                  .get(incomingUuid, incomingUuid) as any)
+              : null) ||
+            (incomingInvNo
+              ? (db
+                  .prepare(
+                    'SELECT id, invoice_number, status, created_at, updated_at FROM sales WHERE invoice_number = ? LIMIT 1'
+                  )
+                  .get(incomingInvNo) as any)
+              : null);
+          let targetId = Number(existingSaleRow?.id || payload.id || item.local_id);
+          if (!existingSaleRow && targetId > 0) {
+            existingSaleRow = db
+              .prepare('SELECT id, invoice_number, status, created_at, updated_at FROM sales WHERE id = ?')
+              .get(targetId) as any;
           }
-          const existingSaleRow = db.prepare('SELECT id, invoice_number, status, created_at, updated_at FROM sales WHERE id = ?').get(targetId) as any;
+          if (!targetId || Number.isNaN(targetId)) {
+            throw new Error('Valid sale UUID, invoice number, or ID is required for UPDATE_SALE');
+          }
           const incomingSaleSt = String(payload.status || '').trim().toLowerCase();
           const isIncomingHeldSale = ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(incomingSaleSt);
           const isExistingCompletedSale = ['completed', 'posted'].includes(String(existingSaleRow?.status || '').trim().toLowerCase());
@@ -1049,10 +1060,29 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
             invoice_number: billNo,
           });
         } else if (action === 'UPDATE_PURCHASE') {
-          const targetId = Number(payload.id || item.local_id);
-          const existingPurRow = targetId > 0
-            ? (db.prepare('SELECT id, bill_number, status, created_at, updated_at FROM purchases WHERE id = ?').get(targetId) as any)
-            : undefined;
+          const incomingPurUuid = String(payload.record_uuid || payload.client_request_id || '').trim();
+          const incomingPurBill = String(payload.bill_number || '').trim();
+          let existingPurRow =
+            (incomingPurUuid
+              ? (db
+                  .prepare(
+                    'SELECT id, bill_number, status, created_at, updated_at FROM purchases WHERE record_uuid = ? OR client_request_id = ? LIMIT 1'
+                  )
+                  .get(incomingPurUuid, incomingPurUuid) as any)
+              : undefined) ||
+            (incomingPurBill
+              ? (db
+                  .prepare(
+                    'SELECT id, bill_number, status, created_at, updated_at FROM purchases WHERE bill_number = ? LIMIT 1'
+                  )
+                  .get(incomingPurBill) as any)
+              : undefined);
+          const targetId = Number(existingPurRow?.id || payload.id || item.local_id);
+          if (!existingPurRow && targetId > 0) {
+            existingPurRow = db
+              .prepare('SELECT id, bill_number, status, created_at, updated_at FROM purchases WHERE id = ?')
+              .get(targetId) as any;
+          }
           const isIncomingHeldPur = isHeldOrDraftStatus(payload.status);
           const isExistingCompletedPur = ['completed', 'posted'].includes(String(existingPurRow?.status || '').trim().toLowerCase());
           const isDuplicateHoldConversion = Boolean(payload.from_hold_conversion) && isExistingCompletedPur;
@@ -1208,9 +1238,20 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
 
           results.push({ client_tx_id, status: 'synced', server_id: itemId, invoice_number: code });
         } else if (action === 'UPDATE_ITEM') {
-          const itemId = Number(payload.id || item.local_id);
-          if (itemId > 0) {
-            const existingItemRow = db.prepare('SELECT id, created_at, updated_at FROM items WHERE id = ?').get(itemId) as any;
+          const incomingItemUuid = String(payload.record_uuid || '').trim();
+          const incomingItemCode = String(payload.item_code || '').trim();
+          let existingItemRow =
+            (incomingItemUuid
+              ? (db.prepare('SELECT id, created_at, updated_at FROM items WHERE record_uuid = ? LIMIT 1').get(incomingItemUuid) as any)
+              : null) ||
+            (incomingItemCode
+              ? (db.prepare('SELECT id, created_at, updated_at FROM items WHERE LOWER(item_code) = LOWER(?) LIMIT 1').get(incomingItemCode) as any)
+              : null);
+          const itemId = Number(existingItemRow?.id || payload.id || item.local_id);
+          if (!existingItemRow && itemId > 0) {
+            existingItemRow = db.prepare('SELECT id, created_at, updated_at FROM items WHERE id = ?').get(itemId) as any;
+          }
+          if (itemId > 0 && existingItemRow) {
             if (!isIncomingStale(existingItemRow, payload)) {
               const packing = String(payload.packing || payload.pack_size || '1x1');
               const unitsPerPack = parseUnitsPerPack(packing);
@@ -1383,9 +1424,20 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
             invoice_number: generated.nextCode,
           });
         } else if (action === 'UPDATE_ACCOUNT') {
-          const accId = Number(payload.id || item.local_id);
-          if (accId > 0) {
-            const existingAccRow = db.prepare('SELECT id, created_at, updated_at FROM accounts WHERE id = ?').get(accId) as any;
+          const incomingAccUuid = String(payload.record_uuid || '').trim();
+          const incomingAccCode = String(payload.account_code || '').trim();
+          let existingAccRow =
+            (incomingAccUuid
+              ? (db.prepare('SELECT id, created_at, updated_at FROM accounts WHERE record_uuid = ? LIMIT 1').get(incomingAccUuid) as any)
+              : null) ||
+            (incomingAccCode
+              ? (db.prepare('SELECT id, created_at, updated_at FROM accounts WHERE LOWER(account_code) = LOWER(?) LIMIT 1').get(incomingAccCode) as any)
+              : null);
+          const accId = Number(existingAccRow?.id || payload.id || item.local_id);
+          if (!existingAccRow && accId > 0) {
+            existingAccRow = db.prepare('SELECT id, created_at, updated_at FROM accounts WHERE id = ?').get(accId) as any;
+          }
+          if (accId > 0 && existingAccRow) {
             if (!isIncomingStale(existingAccRow, payload)) {
               const nextSyncType =
                 payload.account_type ??
@@ -1612,17 +1664,70 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
             invoice_number: cbResult.nextVoucherNumber,
           });
         } else if (action === 'UPDATE_CASH_BOOK_VOUCHER') {
-          const targetId = Number(payload.id || item.local_id);
-          if (targetId > 0) {
-            const existingCb = db
+          const incomingCbUuid = String(payload.record_uuid || payload.client_tx_id || client_tx_id || '').trim();
+          const incomingCbNo = String(payload.voucher_number || '').trim();
+          let existingCb =
+            (incomingCbUuid
+              ? (db
+                  .prepare(
+                    'SELECT * FROM cash_book_vouchers WHERE record_uuid = ? OR client_tx_id = ? LIMIT 1'
+                  )
+                  .get(incomingCbUuid, incomingCbUuid) as any)
+              : null) ||
+            (incomingCbNo
+              ? (db
+                  .prepare('SELECT * FROM cash_book_vouchers WHERE voucher_number = ? LIMIT 1')
+                  .get(incomingCbNo) as any)
+              : null);
+          const targetId = Number(existingCb?.id || payload.id || item.local_id);
+          if (!existingCb && targetId > 0) {
+            existingCb = db
               .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
               .get(targetId) as any;
-            if (existingCb && !isIncomingStale(existingCb, payload)) {
-              const recAmt = round2(Math.max(0, Number(payload.receipt_amount ?? existingCb.receipt_amount ?? 0)));
-              const payAmt = round2(Math.max(0, Number(payload.payment_amount ?? existingCb.payment_amount ?? 0)));
-              const netAmt = recAmt > 0 ? recAmt : payAmt;
-              const headId = Number(payload.head_account_id || existingCb.head_account_id);
-              const cbId = Number(payload.cash_bank_account_id || existingCb.cash_bank_account_id);
+          }
+          if (targetId > 0 && existingCb && !isIncomingStale(existingCb, payload)) {
+            const nextType = String(payload.transaction_type ?? existingCb.transaction_type);
+            const hasExplicitRecPay =
+              payload.receipt_amount !== undefined || payload.payment_amount !== undefined;
+            const fallbackAmt = round2(
+              Math.max(0, Number(payload.amount ?? payload.net_amount ?? existingCb.net_amount ?? 0))
+            );
+            const isReceiptType =
+              nextType.toLowerCase() === 'receipt' ||
+              (!hasExplicitRecPay && Number(existingCb.receipt_amount || 0) > 0);
+            const recAmt = round2(
+              Math.max(
+                0,
+                Number(
+                  hasExplicitRecPay
+                    ? payload.receipt_amount ?? existingCb.receipt_amount ?? 0
+                    : isReceiptType
+                    ? fallbackAmt
+                    : 0
+                )
+              )
+            );
+            const payAmt = round2(
+              Math.max(
+                0,
+                Number(
+                  hasExplicitRecPay
+                    ? payload.payment_amount ?? existingCb.payment_amount ?? 0
+                    : !isReceiptType
+                    ? fallbackAmt
+                    : 0
+                )
+              )
+            );
+            const netAmt = recAmt > 0 ? recAmt : payAmt;
+            const headId = Number(payload.head_account_id || existingCb.head_account_id);
+            const cbId = Number(payload.cash_bank_account_id || existingCb.cash_bank_account_id);
+            const oldHeadId = Number(existingCb.head_account_id || 0);
+            const oldCbId = Number(existingCb.cash_bank_account_id || 0);
+            const nextDate = String(payload.voucher_date ?? existingCb.voucher_date);
+            const nextNarration = String(payload.narration ?? existingCb.narration ?? '');
+
+            db.transaction(() => {
               db.prepare(`
                 UPDATE cash_book_vouchers
                 SET voucher_date = COALESCE(?, voucher_date),
@@ -1648,8 +1753,49 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
                 payload.reference_number ?? null,
                 targetId
               );
-              recalculateAccountBalance(headId);
-              recalculateAccountBalance(cbId);
+
+              if (existingCb.journal_entry_id && netAmt > 0) {
+                const jeId = Number(existingCb.journal_entry_id);
+                const isReceipt = recAmt > 0 || nextType.toLowerCase() === 'receipt';
+                const debitAccId = isReceipt ? cbId : headId;
+                const creditAccId = isReceipt ? headId : cbId;
+                const headAccRow = db
+                  .prepare('SELECT account_group FROM accounts WHERE id = ?')
+                  .get(headId) as { account_group?: string } | undefined;
+                const headLedgerType =
+                  headAccRow?.account_group === 'Customer'
+                    ? 'customer'
+                    : headAccRow?.account_group === 'Supplier'
+                    ? 'supplier'
+                    : 'general';
+                const debitLedger = isReceipt ? 'general' : headLedgerType;
+                const creditLedger = isReceipt ? headLedgerType : 'general';
+
+                db.prepare(`
+                  UPDATE journal_entries
+                  SET entry_date = ?,
+                      description = ?,
+                      total_debit = ?,
+                      total_credit = ?,
+                      is_balanced = 1
+                  WHERE id = ?
+                `).run(nextDate, nextNarration, netAmt, netAmt, jeId);
+
+                db.prepare('DELETE FROM journal_entry_lines WHERE journal_entry_id = ?').run(jeId);
+                db.prepare(`
+                  INSERT INTO journal_entry_lines (journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration)
+                  VALUES (?, ?, ?, ?, 0.0, ?)
+                `).run(jeId, debitAccId, debitLedger, netAmt, nextNarration);
+                db.prepare(`
+                  INSERT INTO journal_entry_lines (journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration)
+                  VALUES (?, ?, ?, 0.0, ?, ?)
+                `).run(jeId, creditAccId, creditLedger, netAmt, nextNarration);
+              }
+            })();
+
+            const affectedAccIds = new Set<number>([headId, cbId, oldHeadId, oldCbId].filter((x) => x > 0));
+            for (const aid of affectedAccIds) {
+              recalculateAccountBalance(aid);
             }
           }
           db.prepare(`
@@ -2205,8 +2351,9 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
       failedCount: results.filter((r) => r.status === 'failed').length,
       results,
       cloudSync,
-      cloud_confirmed: true,
-      sync_status: 'synced',
+      server_persisted: true,
+      cloud_confirmed: Boolean(cloudSync.cloudConfirmed),
+      sync_status: cloudSync.status,
       serverTime: new Date().toISOString(),
     });
   } catch (error: unknown) {
@@ -2444,13 +2591,14 @@ syncRouter.post('/restore-cloud-records', authenticateToken, requireRole(['Super
       result.restoredVouchers;
 
     if (totalRestored > 0) {
-      await syncDatabaseToCloudSQL('restore-cloud-records');
+      recordCloudMutationCommittedInRoute(res, 'POST', '/api/sync/restore-cloud-records');
     }
 
     return res.json({
       success: true,
       ...result,
       totalRestored,
+      cloudSync: getCloudSyncResponseMeta(),
     });
   } catch (error: unknown) {
     const errorMsg = error instanceof Error ? error.message : String(error);

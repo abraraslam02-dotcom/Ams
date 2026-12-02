@@ -411,8 +411,9 @@ class OfflineStorage {
 
   async getPendingSyncItems(): Promise<OfflineSyncItem[]> {
     const all = await this.getAll<OfflineSyncItem>('sync_queue');
+    // Only prune items once cloud_confirmed is explicitly true (Firebase Manual Sync confirmed)
     const confirmedToPrune = all.filter(
-      (i) => i.status === 'synced' && (i.cloud_confirmed === true || i.server_persisted === true)
+      (i) => i.status === 'synced' && i.cloud_confirmed === true
     );
     for (const s of confirmedToPrune) {
       if (s.client_tx_id) {
@@ -420,7 +421,7 @@ class OfflineStorage {
       }
     }
     return all
-      .filter((i) => !(i.status === 'synced' && (i.cloud_confirmed === true || i.server_persisted === true)))
+      .filter((i) => !(i.status === 'synced' && i.cloud_confirmed === true))
       .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
   }
 
@@ -464,18 +465,22 @@ class OfflineStorage {
   ): Promise<void> {
     const existing = await this.get<OfflineSyncItem>('sync_queue', clientTxId);
     if (!existing) return;
-    if (status === 'synced' && (extra?.cloud_confirmed !== false || extra?.server_persisted === true)) {
+    // Never delete from sync_queue unless Firebase cloud_confirmed is explicitly true
+    if (status === 'synced' && extra?.cloud_confirmed === true) {
       await this.delete('sync_queue', clientTxId).catch(() => {});
       return;
     }
-    existing.status = status;
+    existing.status =
+      status === 'synced' && extra?.cloud_confirmed !== true ? 'pending_sync' : status;
     if (extra?.error !== undefined) existing.error = extra.error;
     if (extra?.server_id !== undefined) existing.server_id = extra.server_id;
     if (extra?.server_invoice_number !== undefined)
       existing.server_invoice_number = extra.server_invoice_number;
     if (extra?.server_persisted !== undefined) existing.server_persisted = extra.server_persisted;
     if (extra?.cloud_confirmed !== undefined) existing.cloud_confirmed = extra.cloud_confirmed;
-    if (status === 'synced') existing.synced_at = new Date().toISOString();
+    if (status === 'synced' && extra?.cloud_confirmed === true) {
+      existing.synced_at = new Date().toISOString();
+    }
     if (status === 'failed' || status === 'sync_error') {
       existing.retry_count = (existing.retry_count || 0) + 1;
     }

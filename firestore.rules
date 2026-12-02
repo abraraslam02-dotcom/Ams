@@ -147,6 +147,37 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidSyncLock(data, storeId) {
+      let keys = [
+        'lockId',
+        'storeId',
+        'ownerUid',
+        'deviceId',
+        'operation',
+        'lockedBy',
+        'status',
+        'acquiredAtMs',
+        'expiresAtMs',
+        'createdAt',
+        'updatedAt'
+      ];
+      return data.keys().hasAll(keys) &&
+        data.keys().hasOnly(keys) &&
+        data.lockId is string && data.lockId.size() >= 3 && data.lockId.size() <= 128 &&
+        data.storeId is string && data.storeId.size() >= 3 && data.storeId.size() <= 128 && data.storeId == storeId &&
+        data.ownerUid is string && data.ownerUid.size() >= 3 && data.ownerUid.size() <= 128 &&
+        data.deviceId is string && data.deviceId.size() >= 3 && data.deviceId.size() <= 128 &&
+        data.operation is string && data.operation in ['upload', 'restore', 'two_way_sync'] &&
+        data.lockedBy is string && data.lockedBy.size() >= 1 && data.lockedBy.size() <= 150 &&
+        data.status is string && data.status in ['active', 'released'] &&
+        (data.acquiredAtMs is int || data.acquiredAtMs is number) &&
+        data.acquiredAtMs > 0 &&
+        (data.expiresAtMs is int || data.expiresAtMs is number) &&
+        data.expiresAtMs >= data.acquiredAtMs &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // ===============================================================
     // 1. PUBLIC USER PROFILES (/users/{userId}) - ZERO PII
     // ===============================================================
@@ -359,6 +390,75 @@ service cloud.firestore {
           isValidId(batchId) &&
           (existing().ownerUid == request.auth.uid || isAdmin()) &&
           (existing().status != 'archived' || isAdmin()) &&
+          isParentStoreOwner(storeId);
+      }
+
+      // ===============================================================
+      // 6. DISTRIBUTED SYNC MUTEX LOCKS (/stores/{storeId}/syncLocks/{lockId})
+      // ===============================================================
+      match /syncLocks/{lockId} {
+        allow get: if isAuthenticated() &&
+          isValidId(storeId) &&
+          isValidId(lockId) &&
+          (
+            storeId == 'store_' + request.auth.uid ||
+            isAdmin() ||
+            resource == null ||
+            (resource != null && resource.data.ownerUid == request.auth.uid)
+          );
+
+        allow list: if isAuthenticated() &&
+          (resource.data.ownerUid == request.auth.uid || isAdmin());
+
+        allow create: if isAuthenticated() &&
+          isValidId(storeId) &&
+          isValidId(lockId) &&
+          isValidSyncLock(incoming(), storeId) &&
+          (incoming().ownerUid == request.auth.uid || isAdmin()) &&
+          incoming().status == 'active' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isParentStoreOwner(storeId);
+
+        allow update: if isAuthenticated() &&
+          isValidId(storeId) &&
+          isValidId(lockId) &&
+          isValidSyncLock(incoming(), storeId) &&
+          (existing().ownerUid == request.auth.uid || isAdmin()) &&
+          incoming().storeId == existing().storeId &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().updatedAt == request.time &&
+          isParentStoreOwner(storeId) &&
+          (
+            isAdmin() ||
+            (
+              existing().status == 'active' &&
+              incoming().status == 'released' &&
+              incoming().lockId == existing().lockId &&
+              incoming().createdAt == existing().createdAt &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            ) ||
+            (
+              (existing().status == 'released' || existing().expiresAtMs < request.time.toMillis() || existing().deviceId == incoming().deviceId) &&
+              incoming().status == 'active' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'lockId',
+                'deviceId',
+                'operation',
+                'lockedBy',
+                'status',
+                'acquiredAtMs',
+                'expiresAtMs',
+                'createdAt',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isAuthenticated() &&
+          isValidId(storeId) &&
+          isValidId(lockId) &&
+          (existing().ownerUid == request.auth.uid || isAdmin()) &&
           isParentStoreOwner(storeId);
       }
     }

@@ -603,7 +603,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
                 : 'Not synced yet'}
             </div>
             <div className="text-[11px] text-slate-600">
-              {`Status: ${status?.cloudSyncStatus || 'Ready'} • Cloud SQL Version #${status?.cloud?.lastVersionSeq ?? 0}`}
+              {`Status: ${status?.cloudSyncStatus || 'Not Run'} • Firebase Manual Sync`}
             </div>
           </div>
 
@@ -660,7 +660,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
           <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
-              <div className="font-bold">Last Cloud SQL Sync Notice</div>
+              <div className="font-bold">Last Cloud Sync Notice</div>
               <div className="text-[11px] mt-0.5 leading-relaxed">
                 {status.lastCloudSyncError} — All local transactions remain safely stored in your local SQLite database.
               </div>
@@ -1001,7 +1001,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
                   Windows Installation Package (Local Desktop App + Database)
                 </div>
                 <div className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
-                  Install Abrar Medical Store directly on your Windows 10/11 PC (<span className="font-mono">D:\AbrarMedicalStore</span>) with your permanent SQLite database on D: drive, Desktop &amp; Start Menu shortcut, and full Offline Mode with manual Cloud SQL PostgreSQL sync.
+                  Install Abrar Medical Store directly on your Windows 10/11 PC (<span className="font-mono">D:\AbrarMedicalStore</span>) with your permanent SQLite database on D: drive, Desktop &amp; Start Menu shortcut, and full Offline Mode with manual Firebase Cloud sync.
                 </div>
               </div>
             </div>

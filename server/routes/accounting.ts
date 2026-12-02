@@ -4,6 +4,13 @@ import type { Request, Response } from 'express';
 import { getDatabase } from '../db/connection.ts';
 import { recalculateAccountBalance, POSTED_INVOICE_JE_FILTER_SQL } from './accounts.ts';
 import { round2 } from './purchases.ts';
+import { requireRole, type AuthenticatedRequest } from '../middleware/authMiddleware.ts';
+import { triggerPreChangeBackupIfEnabled } from '../services/backupService.ts';
+import {
+  findDuplicateLedgerEntries,
+  findDuplicateLedgerEntriesInCloudBatches,
+  resolveDuplicateLedgerEntries,
+} from '../services/ledgerIntegrityService.ts';
 
 export const accountingRouter = Router();
 
@@ -1174,13 +1181,14 @@ function buildDetailedAccountLedger(
          jl.debit_amount,
          jl.credit_amount,
          CASE
-           WHEN je.reference_type = 'SALE' THEN (SELECT invoice_number FROM sales WHERE id = je.reference_id)
+           WHEN je.reference_type IN ('SALE', 'SALES') THEN (SELECT invoice_number FROM sales WHERE id = je.reference_id)
            WHEN je.reference_type = 'SALE_RETURN' THEN (SELECT return_number FROM sale_returns WHERE id = je.reference_id)
            WHEN je.reference_type = 'PURCHASE' THEN (SELECT bill_number FROM purchases WHERE id = je.reference_id)
            WHEN je.reference_type = 'PURCHASE_RETURN' THEN (SELECT debit_note_number FROM purchase_returns WHERE id = je.reference_id)
            WHEN je.reference_type = 'VOUCHER' THEN COALESCE(
              (SELECT voucher_number FROM accounting_vouchers WHERE journal_entry_id = je.id),
              (SELECT voucher_number FROM payment_vouchers WHERE journal_entry_id = je.id),
+             (SELECT voucher_number FROM cash_book_vouchers WHERE journal_entry_id = je.id),
              je.entry_number
            )
            WHEN je.reference_type = 'ADJUSTMENT' THEN COALESCE(
@@ -1541,6 +1549,128 @@ accountingRouter.get('/ledgers/bank-book', (req: Request, res: Response) => {
     return res.status(500).json({ success: false, error: msg });
   }
 });
+
+/**
+ * GET /api/accounting/ledgers/duplicates
+ * Non-destructive scan across all ledgers (or filtered account/invoice number like SI-001-30-NOV-2026)
+ * to locate duplicate journal entries and identical same-side ledger postings.
+ */
+accountingRouter.get('/ledgers/duplicates', (req: Request, res: Response) => {
+  try {
+    const { q, searchQuery, accountId, startDate, endDate } = req.query;
+    const rawQuery = typeof q === 'string' ? q : typeof searchQuery === 'string' ? searchQuery : undefined;
+    const parsedAccId =
+      typeof accountId === 'string' && accountId !== 'all' && accountId.trim() !== ''
+        ? Number(accountId)
+        : undefined;
+
+    const result = findDuplicateLedgerEntries({
+      searchQuery: rawQuery,
+      accountId: parsedAccId && Number.isFinite(parsedAccId) ? parsedAccId : undefined,
+      startDate: typeof startDate === 'string' ? startDate : undefined,
+      endDate: typeof endDate === 'string' ? endDate : undefined,
+    });
+
+    return res.json({
+      success: true,
+      ...result,
+    });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * POST /api/accounting/ledgers/duplicates/scan-cloud
+ * Read-only duplicate ledger scan over Firebase syncBatches payloads.
+ */
+accountingRouter.post('/ledgers/duplicates/scan-cloud', (req: Request, res: Response) => {
+  try {
+    const rawBatches = req.body?.batches;
+    if (!Array.isArray(rawBatches)) {
+      return res.status(400).json({ success: false, error: 'batches array is required.' });
+    }
+    if (rawBatches.length > 500) {
+      return res.status(400).json({ success: false, error: 'Too many batches submitted in one scan.' });
+    }
+
+    const rawQuery =
+      typeof req.body?.q === 'string'
+        ? req.body.q
+        : typeof req.body?.searchQuery === 'string'
+        ? req.body.searchQuery
+        : undefined;
+    const parsedAccId =
+      req.body?.accountId && req.body.accountId !== 'all' ? Number(req.body.accountId) : undefined;
+
+    const result = findDuplicateLedgerEntriesInCloudBatches(rawBatches, {
+      searchQuery: rawQuery,
+      accountId: parsedAccId && Number.isFinite(parsedAccId) ? parsedAccId : undefined,
+      startDate: typeof req.body?.startDate === 'string' ? req.body.startDate : undefined,
+      endDate: typeof req.body?.endDate === 'string' ? req.body.endDate : undefined,
+    });
+
+    return res.json({
+      success: true,
+      ...result,
+    });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * POST /api/accounting/ledgers/duplicates/resolve
+ * Super Admin / Administrator only: creates a pre-change backup, removes verified duplicate JEs,
+ * and recalculates affected account balances atomically.
+ */
+accountingRouter.post(
+  '/ledgers/duplicates/resolve',
+  requireRole(['Super Admin', 'Administrator']),
+  (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const actor = req.user?.username || 'Super Admin';
+      const duplicateJournalEntryIds = Array.isArray(req.body?.duplicateJournalEntryIds)
+        ? req.body.duplicateJournalEntryIds
+            .map((id: unknown) => Number(id))
+            .filter((id: number) => Number.isInteger(id) && id > 0)
+        : [];
+      const runAutoReconcile = Boolean(req.body?.runAutoReconcile);
+
+      if (duplicateJournalEntryIds.length === 0 && !runAutoReconcile) {
+        return res.status(400).json({
+          success: false,
+          error: 'Select at least one duplicate journal entry ID or enable runAutoReconcile.',
+        });
+      }
+
+      triggerPreChangeBackupIfEnabled('Resolve Duplicate Ledger Entries', actor);
+
+      const resolution = resolveDuplicateLedgerEntries({
+        duplicateJournalEntryIds,
+        runAutoReconcile,
+        resolvedBy: actor,
+      });
+
+      return res.json({
+        ...resolution,
+        message:
+          resolution.removedJournalEntriesCount > 0 ||
+          (resolution.autoReconcileReport &&
+            resolution.autoReconcileReport.removedDuplicateSaleJEs +
+              resolution.autoReconcileReport.removedDuplicatePurchaseJEs >
+              0)
+            ? `Removed ${resolution.removedJournalEntriesCount} duplicate ledger entries and recalculated ${resolution.recalculatedAccountIds.length} account(s).`
+            : 'No removable duplicate journal entries were modified.',
+      });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return res.status(500).json({ success: false, error: msg });
+    }
+  }
+);
 
 /**
  * 4. ADVANCE TAX ACCOUNTING MODULE

@@ -104,3 +104,56 @@ export type FinancialReportKey =
   | 'expense-summary'
   | 'income-summary'
   | 'advance-tax-report';
+
+export interface LedgerDuplicateLineItem {
+  journalLineId: number;
+  journalEntryId: number;
+  entryNumber: string;
+  entryDate: string;
+  referenceType: string;
+  referenceId: number | null;
+  documentNumber: string;
+  accountId: number;
+  accountCode: string;
+  accountName: string;
+  accountGroup: string;
+  ledgerType: string;
+  debitAmount: number;
+  creditAmount: number;
+  description: string;
+  isPrimaryLinked: boolean;
+  safeToRemoveJe: boolean;
+  sameJournalEntryAsKeep: boolean;
+}
+
+export interface LedgerDuplicateGroup {
+  groupKey: string;
+  matchType: 'SAME_DOC_SAME_SIDE' | 'IDENTICAL_POSTING' | 'DUPLICATE_DOCUMENT_HEADER';
+  severity: 'exact' | 'review';
+  documentNumber: string;
+  accountId: number;
+  accountCode: string;
+  accountName: string;
+  accountGroup: string;
+  side: 'Debit' | 'Credit' | 'Header';
+  duplicateCount: number;
+  excessAmount: number;
+  reason: string;
+  keepEntry: LedgerDuplicateLineItem;
+  duplicateEntries: LedgerDuplicateLineItem[];
+}
+
+export interface LedgerDuplicateScanResult {
+  success?: boolean;
+  source: 'local_sqlite' | 'firebase_cloud';
+  scannedLinesCount: number;
+  scannedAccountsCount: number;
+  totalGroupsFound: number;
+  totalDuplicateRowsFound: number;
+  totalExcessDebit: number;
+  totalExcessCredit: number;
+  safeAutoCleanCount: number;
+  groups: LedgerDuplicateGroup[];
+  checkedAt: string;
+}
+

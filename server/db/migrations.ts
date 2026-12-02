@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import Database from 'better-sqlite3';
 import { getDatabase } from './connection.ts';
 import { SCHEMA_SQL } from './schema.ts';
@@ -173,6 +174,8 @@ export function runMigrations(): MigrationResult {
     '041_gift_items_deals_and_inventory_demand_45_days',
     '042_local_udhar_register',
     '043_employee_opening_balance_and_linked_account',
+    '044_permanent_record_uuid_and_tombstone_hardening',
+    '045_committee_management',
   ];
 
   // CRITICAL DB PROTECTION: Before executing any pending migration on an existing database,
@@ -5143,6 +5146,381 @@ export function runMigrations(): MigrationResult {
       );
     }
 
+    // =========================================================================
+    // MIGRATION 44: PERMANENT RECORD UUIDs & TOMBSTONE HARDENING
+    // =========================================================================
+    const migrationName44 = '044_permanent_record_uuid_and_tombstone_hardening';
+    const applied44 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName44);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS sync_tombstones (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        client_tx_id TEXT,
+        record_uuid TEXT,
+        natural_key TEXT,
+        sync_session_id TEXT,
+        deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
+    const tombCols = (
+      db.prepare('PRAGMA table_info("sync_tombstones")').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (!tombCols.includes('record_uuid')) {
+      db.exec('ALTER TABLE sync_tombstones ADD COLUMN record_uuid TEXT;');
+    }
+    if (!tombCols.includes('natural_key')) {
+      db.exec('ALTER TABLE sync_tombstones ADD COLUMN natural_key TEXT;');
+    }
+    if (!tombCols.includes('sync_session_id')) {
+      db.exec('ALTER TABLE sync_tombstones ADD COLUMN sync_session_id TEXT;');
+    }
+    if (!tombCols.includes('client_tx_id')) {
+      db.exec('ALTER TABLE sync_tombstones ADD COLUMN client_tx_id TEXT;');
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_sync_tombstones_table ON sync_tombstones(table_name, record_id);
+      CREATE INDEX IF NOT EXISTS idx_sync_tombstones_uuid ON sync_tombstones(table_name, record_uuid);
+      CREATE INDEX IF NOT EXISTS idx_sync_tombstones_natkey ON sync_tombstones(table_name, natural_key);
+      CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted_at ON sync_tombstones(deleted_at);
+    `);
+
+    const uuidTargetTables: Array<{
+      table: string;
+      txCols?: string[];
+      natKeyExpr?: string;
+    }> = [
+      { table: 'company_settings' },
+      { table: 'advance_tax_settings' },
+      { table: 'cities', natKeyExpr: "NULLIF(TRIM(OLD.name), '')" },
+      { table: 'accounts', natKeyExpr: "NULLIF(TRIM(OLD.account_code), '')" },
+      { table: 'item_companies', natKeyExpr: "NULLIF(TRIM(OLD.name), '')" },
+      { table: 'items', natKeyExpr: "NULLIF(TRIM(OLD.item_code), '')" },
+      { table: 'item_variants' },
+      { table: 'item_variant_barcodes', natKeyExpr: "NULLIF(TRIM(OLD.barcode), '')" },
+      { table: 'item_packing_levels' },
+      { table: 'item_purchase_units' },
+      { table: 'inventory', natKeyExpr: "CAST(OLD.item_id AS TEXT) || '|' || COALESCE(OLD.batch_number, '') || '|' || COALESCE(OLD.expiry_date, '')" },
+      { table: 'trade_offers' },
+      { table: 'party_discounts' },
+      { table: 'party_discount_history' },
+      { table: 'salesmen', natKeyExpr: "NULLIF(TRIM(OLD.salesman_code), '')" },
+      { table: 'deliverymen' },
+      { table: 'towns' },
+      { table: 'town_areas' },
+      { table: 'employees', natKeyExpr: "NULLIF(TRIM(OLD.employee_code), '')" },
+      { table: 'employee_salary_structures' },
+      { table: 'purchases', txCols: ['client_request_id'], natKeyExpr: "NULLIF(TRIM(OLD.bill_number), '')" },
+      { table: 'purchase_items' },
+      { table: 'purchase_returns', txCols: ['client_tx_id', 'client_request_id'], natKeyExpr: "NULLIF(TRIM(OLD.return_number), '')" },
+      { table: 'purchase_return_items' },
+      { table: 'sales', txCols: ['client_request_id'], natKeyExpr: "NULLIF(TRIM(OLD.invoice_number), '')" },
+      { table: 'sale_items' },
+      { table: 'sale_returns', txCols: ['client_tx_id', 'client_request_id'], natKeyExpr: "NULLIF(TRIM(OLD.return_number), '')" },
+      { table: 'sale_return_items' },
+      { table: 'journal_entries', natKeyExpr: "NULLIF(TRIM(OLD.entry_number), '')" },
+      { table: 'journal_entry_lines' },
+      { table: 'cash_book_vouchers', txCols: ['client_tx_id', 'client_request_id'], natKeyExpr: "NULLIF(TRIM(OLD.voucher_number), '')" },
+      { table: 'accounting_vouchers', txCols: ['client_request_id'], natKeyExpr: "NULLIF(TRIM(OLD.voucher_number), '')" },
+      { table: 'accounting_voucher_lines' },
+      { table: 'payment_vouchers', natKeyExpr: "NULLIF(TRIM(OLD.voucher_number), '')" },
+      { table: 'expenses' },
+      { table: 'batch_stock_movements' },
+      { table: 'stock_ledger' },
+      { table: 'stock_adjustments', natKeyExpr: "NULLIF(TRIM(OLD.adjustment_number), '')" },
+      { table: 'stock_adjustment_items' },
+      { table: 'stock_transfers', natKeyExpr: "NULLIF(TRIM(OLD.transfer_number), '')" },
+      { table: 'stock_transfer_items' },
+      { table: 'physical_verifications', natKeyExpr: "NULLIF(TRIM(OLD.verification_number), '')" },
+      { table: 'physical_verification_items' },
+      { table: 'supply_bookings', natKeyExpr: "NULLIF(TRIM(OLD.booking_number), '')" },
+      { table: 'supply_booking_items' },
+      { table: 'town_supplies', natKeyExpr: "NULLIF(TRIM(OLD.supply_number), '')" },
+      { table: 'town_supply_items' },
+      { table: 'party_supplies', natKeyExpr: "NULLIF(TRIM(OLD.supply_number), '')" },
+      { table: 'party_supply_items' },
+      { table: 'supply_dispatches' },
+      { table: 'supply_returns', natKeyExpr: "NULLIF(TRIM(OLD.return_number), '')" },
+      { table: 'supply_return_items' },
+      { table: 'supply_recoveries', natKeyExpr: "NULLIF(TRIM(OLD.recovery_number), '')" },
+      { table: 'salesman_settlements', natKeyExpr: "NULLIF(TRIM(OLD.settlement_number), '')" },
+      { table: 'salesman_settlement_expenses' },
+      { table: 'salesman_commission_payments' },
+      { table: 'payroll_records' },
+      { table: 'salary_payments' },
+      { table: 'employee_advances_loans' },
+      { table: 'employee_advance_loan_recoveries' },
+      { table: 'employee_financial_ledger' },
+      { table: 'local_udhar_persons', txCols: ['client_tx_id'], natKeyExpr: "NULLIF(TRIM(OLD.person_name), '')" },
+      { table: 'local_udhar_transactions', txCols: ['client_tx_id'], natKeyExpr: "NULLIF(TRIM(OLD.client_tx_id), '')" },
+      { table: 'gift_item_records' },
+      { table: 'inventory_demands', natKeyExpr: "NULLIF(TRIM(OLD.demand_number), '')" },
+      { table: 'users', natKeyExpr: "NULLIF(TRIM(OLD.username), '')" },
+    ];
+
+    const sqliteV4UuidExpr =
+      "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random()) % 4 + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
+
+    for (const spec of uuidTargetTables) {
+      const existsTbl = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1")
+        .get(spec.table);
+      if (!existsTbl) continue;
+
+      const tblColsInfo = db
+        .prepare(`PRAGMA table_info("${spec.table}")`)
+        .all() as Array<{ name: string }>;
+      const tblColSet = new Set(tblColsInfo.map((c) => c.name));
+
+      if (!tblColSet.has('record_uuid')) {
+        db.exec(`ALTER TABLE "${spec.table}" ADD COLUMN record_uuid TEXT;`);
+        tblColSet.add('record_uuid');
+      }
+
+      // Non-destructively backfill missing record_uuid values only where NULL or empty
+      const missingRows = db
+        .prepare(
+          `SELECT rowid as _rowid, * FROM "${spec.table}" WHERE record_uuid IS NULL OR TRIM(record_uuid) = ''`
+        )
+        .all() as Array<Record<string, unknown>>;
+
+      if (missingRows.length > 0) {
+        const usedUuids = new Set<string>(
+          (
+            db
+              .prepare(
+                `SELECT record_uuid FROM "${spec.table}" WHERE record_uuid IS NOT NULL AND TRIM(record_uuid) != ''`
+              )
+              .all() as Array<{ record_uuid: string }>
+          ).map((r) => String(r.record_uuid).trim())
+        );
+
+        const updateUuidStmt = db.prepare(
+          `UPDATE "${spec.table}" SET record_uuid = ? WHERE rowid = ?`
+        );
+        for (const r of missingRows) {
+          let candidate = '';
+          for (const txCol of spec.txCols || ['client_request_id', 'client_tx_id']) {
+            if (tblColSet.has(txCol) && r[txCol]) {
+              const clean = String(r[txCol]).trim();
+              if (clean && !usedUuids.has(clean)) {
+                candidate = clean;
+                break;
+              }
+            }
+          }
+          if (!candidate) {
+            candidate = crypto.randomUUID();
+            while (usedUuids.has(candidate)) {
+              candidate = crypto.randomUUID();
+            }
+          }
+          usedUuids.add(candidate);
+          updateUuidStmt.run(candidate, r._rowid);
+        }
+      }
+
+      db.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "uq_${spec.table}_record_uuid" ON "${spec.table}"("record_uuid") WHERE "record_uuid" IS NOT NULL AND TRIM("record_uuid") != '';`
+      );
+
+      // Auto-assign record_uuid on future INSERTs (respecting supplied client_request_id/client_tx_id if non-empty)
+      const availableTxCols = (spec.txCols || ['client_request_id', 'client_tx_id']).filter((c) =>
+        tblColSet.has(c)
+      );
+      const coalescedNewTx =
+        availableTxCols.length > 0
+          ? `COALESCE(${availableTxCols.map((c) => `NULLIF(TRIM(NEW."${c}"), '')`).join(', ')}, ${sqliteV4UuidExpr})`
+          : sqliteV4UuidExpr;
+      try {
+        db.exec(`
+          DROP TRIGGER IF EXISTS "trg_${spec.table}_assign_record_uuid";
+          CREATE TRIGGER "trg_${spec.table}_assign_record_uuid"
+          AFTER INSERT ON "${spec.table}"
+          WHEN NEW.record_uuid IS NULL OR TRIM(NEW.record_uuid) = ''
+          BEGIN
+            UPDATE "${spec.table}"
+            SET record_uuid = ${coalescedNewTx}
+            WHERE rowid = NEW.rowid;
+          END;
+        `);
+      } catch {
+        // ignore trigger error if table lacks standard rowid
+      }
+
+      // Hardened AFTER DELETE tombstone trigger capturing record_uuid, client_tx_id, and natural_key
+      const oldTxCols = availableTxCols.map((c) => `NULLIF(TRIM(OLD."${c}"), '')`);
+      const oldTxExpr =
+        oldTxCols.length > 0
+          ? `COALESCE(${oldTxCols.join(', ')}, OLD.record_uuid)`
+          : 'OLD.record_uuid';
+      const oldIdExpr = tblColSet.has('id') ? 'CAST(OLD.id AS TEXT)' : 'CAST(OLD.rowid AS TEXT)';
+      const oldNatExpr = spec.natKeyExpr || 'NULL';
+      try {
+        db.exec(`
+          DROP TRIGGER IF EXISTS "trg_sync_tombstone_${spec.table}_del";
+          CREATE TRIGGER "trg_sync_tombstone_${spec.table}_del"
+          AFTER DELETE ON "${spec.table}"
+          BEGIN
+            INSERT INTO sync_tombstones (table_name, record_id, client_tx_id, record_uuid, natural_key, deleted_at)
+            VALUES ('${spec.table}', ${oldIdExpr}, ${oldTxExpr}, OLD.record_uuid, ${oldNatExpr}, CURRENT_TIMESTAMP);
+          END;
+        `);
+      } catch {
+        // ignore if table cannot attach trigger
+      }
+    }
+
+    if (!applied44) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName44,
+        44
+      );
+    }
+
+    // =========================================================================
+    // MIGRATION 45: BC / COMMITTEE MANAGEMENT & INITIAL SEED DATA
+    // =========================================================================
+    const migrationName45 = '045_committee_management';
+    const applied45 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName45);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS committees (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        client_tx_id TEXT UNIQUE,
+        committee_number TEXT NOT NULL UNIQUE,
+        committee_name TEXT NOT NULL,
+        daily_installment REAL NOT NULL DEFAULT 0,
+        start_date TEXT NOT NULL,
+        total_committee_amount REAL NOT NULL DEFAULT 0,
+        expected_duration_days INTEGER DEFAULT 0,
+        expected_receiving_date TEXT DEFAULT '',
+        description TEXT DEFAULT '',
+        payment_account_id INTEGER,
+        payment_account_name TEXT DEFAULT '',
+        total_deposited REAL NOT NULL DEFAULT 0,
+        total_received REAL NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'Active',
+        created_by TEXT NOT NULL DEFAULT 'Super Admin',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_committees_number ON committees(committee_number);
+      CREATE INDEX IF NOT EXISTS idx_committees_status ON committees(status);
+
+      CREATE TABLE IF NOT EXISTS committee_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        client_tx_id TEXT UNIQUE,
+        committee_id INTEGER NOT NULL,
+        transaction_type TEXT NOT NULL CHECK(transaction_type IN ('payment', 'receiving', 'opening_balance')),
+        transaction_date TEXT NOT NULL,
+        amount REAL NOT NULL DEFAULT 0,
+        account_id INTEGER,
+        account_name TEXT DEFAULT '',
+        voucher_id INTEGER,
+        voucher_number TEXT DEFAULT '',
+        remarks TEXT DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT 'Super Admin',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (committee_id) REFERENCES committees(id) ON DELETE RESTRICT
+      );
+      CREATE INDEX IF NOT EXISTS idx_committee_tx_committee ON committee_transactions(committee_id, transaction_date, id);
+      CREATE INDEX IF NOT EXISTS idx_committee_tx_voucher ON committee_transactions(voucher_id);
+    `);
+
+    // Ensure system accounts for Committee Payable and Committee Receivable exist
+    const existingCP = db.prepare("SELECT id FROM accounts WHERE account_code = '2150' OR account_name = 'Committee Payable' LIMIT 1").get();
+    if (!existingCP) {
+      db.prepare(`
+        INSERT OR IGNORE INTO accounts (
+          account_code, account_name, account_group, account_type, financial_category,
+          opening_balance, opening_balance_type, current_balance, current_balance_type,
+          is_system_account, status, notes
+        ) VALUES (
+          '2150', 'Committee Payable', 'Current Liability', 'Liability', 'Liabilities',
+          0.0, 'Credit', 0.0, 'Credit',
+          1, 'Active', 'System control account for Committee Installment Payments'
+        )
+      `).run();
+    }
+
+    const existingCR = db.prepare("SELECT id FROM accounts WHERE account_code = '1160' OR account_name = 'Committee Receivable' LIMIT 1").get();
+    if (!existingCR) {
+      db.prepare(`
+        INSERT OR IGNORE INTO accounts (
+          account_code, account_name, account_group, account_type, financial_category,
+          opening_balance, opening_balance_type, current_balance, current_balance_type,
+          is_system_account, status, notes
+        ) VALUES (
+          '1160', 'Committee Receivable', 'Current Asset', 'Asset', 'Assets',
+          0.0, 'Debit', 0.0, 'Debit',
+          1, 'Active', 'System control account for Committee Amount Received'
+        )
+      `).run();
+    }
+
+    // Seed initial committees (BC-001 and BC-002) if none exist
+    const committeeCount = (db.prepare('SELECT COUNT(*) as cnt FROM committees').get() as { cnt: number })?.cnt || 0;
+    if (committeeCount === 0) {
+      const cashAcc = db.prepare("SELECT id, account_name FROM accounts WHERE account_group = 'Cash in Hand' LIMIT 1").get() as { id: number; account_name: string } | undefined;
+      const cashAccId = cashAcc?.id || 1;
+      const cashAccName = cashAcc?.account_name || 'Cash in Hand';
+
+      const insertComm = db.prepare(`
+        INSERT INTO committees (
+          committee_number, committee_name, daily_installment, start_date,
+          total_committee_amount, expected_duration_days, expected_receiving_date,
+          description, payment_account_id, payment_account_name, total_deposited, total_received, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      insertComm.run(
+        'BC-001',
+        'Committee 1',
+        5000,
+        '2026-01-01',
+        0,
+        0,
+        '',
+        'Initial historical committee opening balance',
+        cashAccId,
+        cashAccName,
+        600000,
+        1650000,
+        'Active'
+      );
+
+      insertComm.run(
+        'BC-002',
+        'Committee 2',
+        6000,
+        '2026-01-01',
+        0,
+        0,
+        '',
+        'Initial historical committee opening balance',
+        cashAccId,
+        cashAccName,
+        180000,
+        0,
+        'Active'
+      );
+    }
+
+    if (!applied45) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName45,
+        45
+      );
+    }
+
+
     const tables = db
       .prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC"
@@ -5156,7 +5534,7 @@ export function runMigrations(): MigrationResult {
 
     return {
       success: true,
-      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}`,
+      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}`,
       tablesVerified: tables.length,
       newlyAppliedCount,
       preMigrationBackupPath,

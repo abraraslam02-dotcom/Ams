@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   CheckCircle2,
   Clock,
   Cloud,
@@ -8,6 +9,7 @@ import {
   CloudUpload,
   Database,
   FileText,
+  GitCompare,
   HardDrive,
   History,
   LogIn,
@@ -40,10 +42,10 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
     connectionMessage,
     lastFirestoreError,
     projectId,
-    firestoreDatabaseId,
     activeStoreId,
     syncNotes,
     localSyncStatus,
+    compareReport,
     syncProgress,
     lastActionNotice,
     clearLastFirestoreError,
@@ -52,6 +54,8 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
     signOutFirebase,
     recheckConnection,
     refreshLocalSyncStatus,
+    previewSyncComparison,
+    runTwoWayManualSync,
     uploadLocalBusinessDataToFirebase,
     restoreBusinessDataFromFirebase,
     clearSyncErrors,
@@ -67,6 +71,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
   const summary = localSyncStatus?.businessDataSummary;
   const syncErrors = localSyncStatus?.syncErrors || [];
   const syncHistory = localSyncStatus?.syncHistory || [];
+  const syncStatusLabel = localSyncStatus?.syncStatus || 'Not Run';
 
   const handleConfirmRestore = async () => {
     setShowRestoreConfirmModal(false);
@@ -91,18 +96,30 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
               </span>
               <span
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border ${
-                  firebaseUser
-                    ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/30'
-                    : 'bg-amber-500/20 text-amber-200 border-amber-400/30'
+                  syncProgress.active
+                    ? 'bg-indigo-500/30 text-indigo-100 border-indigo-400/40'
+                    : syncStatusLabel === 'Failed'
+                    ? 'bg-rose-500/20 text-rose-200 border-rose-400/30'
+                    : syncStatusLabel === 'Pending'
+                    ? 'bg-amber-500/20 text-amber-200 border-amber-400/30'
+                    : syncStatusLabel === 'Successful'
+                    ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/30'
+                    : 'bg-cyan-500/20 text-cyan-200 border-cyan-400/30'
                 }`}
               >
-                {firebaseUser
-                  ? syncProgress.active
-                    ? syncProgress.operation === 'restore'
-                      ? 'Restoring from Firestore...'
-                      : 'Uploading to Firestore...'
-                    : 'Manual Cloud Sync Ready'
-                  : 'Sign In for Manual Cloud Sync'}
+                {syncProgress.active
+                  ? syncProgress.operation === 'restore'
+                    ? 'Restoring...'
+                    : syncProgress.operation === 'two_way_sync'
+                    ? 'Two-Way Syncing...'
+                    : syncProgress.operation === 'compare'
+                    ? 'Comparing...'
+                    : 'Uploading...'
+                  : `Status: ${syncStatusLabel}${
+                      (localSyncStatus?.pendingLocalChangesCount ?? 0) > 0
+                        ? ` (${localSyncStatus?.pendingLocalChangesCount} pending)`
+                        : ''
+                    }`}
               </span>
             </div>
             <p className="text-xs text-slate-300 mt-0.5">
@@ -110,7 +127,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
               <span className="font-mono text-emerald-300">
                 {localSyncStatus?.dDriveDatabasePath || 'D:\\AbrarMedicalStore\\Database\\ams_medical.db'}
               </span>
-              ). Synchronization occurs strictly when Super Admin triggers Manual Upload or Restore.
+              ). Firebase is the sole cloud sync engine and runs strictly on Super Admin Manual Sync.
             </p>
           </div>
         </div>
@@ -160,13 +177,18 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
             </span>
           </div>
         )}
+
         {/* Live Manual Sync Progress Bar */}
         {syncProgress.active && (
           <div className="rounded-xl border-2 border-indigo-500 bg-indigo-50/90 p-4 space-y-2.5 shadow-sm">
             <div className="flex items-center justify-between text-xs font-bold text-indigo-950">
               <span className="flex items-center gap-2">
                 <RefreshCw className="w-4 h-4 text-indigo-600 animate-spin" />
-                {syncProgress.operation === 'upload'
+                {syncProgress.operation === 'two_way_sync'
+                  ? 'Running Locked Two-Way Manual Sync (Compare -> Merge -> Upload)...'
+                  : syncProgress.operation === 'compare'
+                  ? 'Comparing Local SQLite vs Firebase Cloud...'
+                  : syncProgress.operation === 'upload'
                   ? 'Uploading Local Business Data to Firebase...'
                   : 'Restoring Business Data from Firebase into Local SQLite...'}
               </span>
@@ -229,7 +251,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
           </div>
         )}
 
-        {/* 5-Option Manual Sync Navigation Bar */}
+        {/* Navigation Bar */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
           <button
             type="button"
@@ -240,8 +262,8 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
                 : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
             }`}
           >
-            <CloudUpload className="w-4 h-4" />
-            <span>1 &amp; 2. Upload / Restore Data</span>
+            <ArrowLeftRight className="w-4 h-4" />
+            <span>1. Two-Way Sync / Upload / Restore</span>
           </button>
 
           <button
@@ -254,7 +276,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
             }`}
           >
             <Clock className="w-4 h-4" />
-            <span>3. View Last Successful Sync</span>
+            <span>2. View Last Successful Sync</span>
           </button>
 
           <button
@@ -267,7 +289,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
             }`}
           >
             <Database className="w-4 h-4" />
-            <span>4. View Sync Status &amp; Ledgers</span>
+            <span>3. Sync Status &amp; Ledgers</span>
           </button>
 
           <button
@@ -281,14 +303,151 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
           >
             <AlertTriangle className="w-4 h-4" />
             <span>
-              5. View Sync Errors ({syncErrors.length + (lastFirestoreError ? 1 : 0)})
+              4. Sync Errors ({syncErrors.length + (lastFirestoreError ? 1 : 0)})
             </span>
           </button>
         </div>
 
-        {/* TAB 1 & 2: UPLOAD LOCAL DATA TO FIREBASE / RESTORE DATA FROM FIREBASE */}
+        {/* TAB 1: TWO-WAY MANUAL SYNC / COMPARE / UPLOAD / RESTORE */}
         {activeTab === 'upload_restore' && (
           <div className="space-y-4">
+            {/* Primary Recommended Action: Controlled Two-Way Manual Sync */}
+            <div className="rounded-xl border-2 border-indigo-200 bg-gradient-to-br from-indigo-50/80 via-white to-emerald-50/60 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-xs font-bold bg-indigo-600 text-white">
+                      <ArrowLeftRight className="w-3.5 h-3.5" />
+                      Recommended: Controlled Two-Way Manual Sync
+                    </span>
+                    <span className="text-[11px] font-semibold text-slate-600">
+                      Pending Local Changes:{' '}
+                      <strong className="text-slate-900">
+                        {localSyncStatus?.pendingLocalChangesCount ?? 0}
+                      </strong>
+                    </span>
+                  </div>
+                  <h4 className="text-sm font-bold text-slate-900 mt-1.5">
+                    Safe Two-Way Sync (Lock &rarr; Compare &rarr; Merge Missing/Updated &amp; Tombstones &rarr; Upload)
+                  </h4>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    Uses permanent transaction UUIDs and natural keys (never overwriting another device&apos;s records by numeric ID). Acquires an exclusive store sync lock, creates an automatic pre-sync SQLite backup, merges missing cloud transactions &amp; tombstones with full FK remapping, preserves any conflicts safely, and uploads your verified canonical database.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                {!firebaseUser ? (
+                  <button
+                    type="button"
+                    onClick={() => void signInWithGoogle()}
+                    disabled={!isSuperAdmin || isSigningIn}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <LogIn className="w-4 h-4" />
+                    {isSuperAdmin ? 'Sign In with Google for Manual Sync' : 'Super Admin Sign-In Required'}
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void runTwoWayManualSync()}
+                      disabled={!isSuperAdmin || syncProgress.active}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ArrowLeftRight className="w-4 h-4" />
+                      {syncProgress.active && syncProgress.operation === 'two_way_sync'
+                        ? 'Synchronizing Two-Way...'
+                        : 'SYNC NOW (Two-Way Safe Merge + Upload)'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void previewSyncComparison()}
+                      disabled={!isSuperAdmin || syncProgress.active}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 shadow-xs transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <GitCompare className="w-4 h-4 text-indigo-600" />
+                      {syncProgress.active && syncProgress.operation === 'compare'
+                        ? 'Comparing...'
+                        : 'Preview & Conflict Report'}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Pre-Sync Comparison & Conflict Preview Report */}
+            {compareReport && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h5 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                    <GitCompare className="w-4 h-4 text-indigo-600" />
+                    Pre-Sync Comparison Report ({new Date(compareReport.checkedAt).toLocaleTimeString()})
+                  </h5>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                      compareReport.conflictCount > 0
+                        ? 'bg-amber-100 text-amber-900'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {compareReport.conflictCount} Conflict(s) Detected
+                  </span>
+                </div>
+
+                <p className="text-xs text-slate-700 font-medium">{compareReport.message}</p>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+                  <div className="p-2.5 rounded-lg bg-white border border-slate-200">
+                    <div className="text-slate-500 text-[11px]">Local Records</div>
+                    <div className="font-bold text-slate-900">{compareReport.localTotalRecords}</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-white border border-slate-200">
+                    <div className="text-slate-500 text-[11px]">Cloud Records</div>
+                    <div className="font-bold text-slate-900">{compareReport.cloudTotalRecords}</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-white border border-slate-200">
+                    <div className="text-slate-500 text-[11px]">New Local Only</div>
+                    <div className="font-bold text-indigo-700">{compareReport.localOnlyCount}</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-white border border-slate-200">
+                    <div className="text-slate-500 text-[11px]">Missing Local (Cloud)</div>
+                    <div className="font-bold text-emerald-700">{compareReport.cloudOnlyCount}</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-white border border-slate-200">
+                    <div className="text-slate-500 text-[11px]">Tombstoned Deletes</div>
+                    <div className="font-bold text-slate-800">{compareReport.tombstonedCount}</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-white border border-slate-200">
+                    <div className="text-slate-500 text-[11px]">Conflicts</div>
+                    <div className="font-bold text-amber-700">{compareReport.conflictCount}</div>
+                  </div>
+                </div>
+
+                {compareReport.conflictsPreview.length > 0 && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 space-y-1.5 text-xs">
+                    <div className="font-bold text-amber-950">
+                      Conflicting Records Preserved Without Silent Overwrite (resolve in Sync Conflicts below):
+                    </div>
+                    <div className="space-y-1 max-h-36 overflow-y-auto">
+                      {compareReport.conflictsPreview.map((c, idx) => (
+                        <div key={`${c.tableName}_${c.recordId}_${idx}`} className="text-[11px] text-amber-900 flex flex-wrap justify-between gap-2">
+                          <span>
+                            <strong>{c.tableName}</strong> — {c.recordLabel} (Changed:{' '}
+                            <span className="font-mono">{c.changedFields.join(', ')}</span>)
+                          </span>
+                          <span className="text-amber-700">
+                            Local: {c.localUpdatedAt || 'n/a'} | Cloud: {c.cloudUpdatedAt || 'n/a'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* OPTION 1: UPLOAD LOCAL DATA TO FIREBASE */}
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-4">
@@ -296,49 +455,32 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold bg-indigo-100 text-indigo-800">
                       <CloudUpload className="w-3.5 h-3.5" />
-                      Option 1: Manual Upload
+                      Manual Upload Only
                     </span>
                     <span className="text-[11px] font-semibold text-slate-500">
-                      Pending Local Changes:{' '}
-                      <strong className="text-slate-900">
-                        {localSyncStatus?.pendingLocalChangesCount ?? 0}
-                      </strong>
+                      Blocks if Cloud has unmerged records
                     </span>
                   </div>
                   <h4 className="text-sm font-bold text-slate-900">
                     Upload Local Data to Firebase
                   </h4>
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    Uploads your Local SQLite business transactions (Sales, Purchases, Returns,
-                    Chart of Accounts, Customer &amp; Supplier Ledgers, Cash/Bank Vouchers, and
-                    Items/Inventory Batches) to Firebase Firestore on demand when you click below.
+                    Uploads verified Local SQLite batches after comparing against Firebase. Automatically pauses if Cloud contains missing/newer records so another device&apos;s entries are never overwritten.
                   </p>
                 </div>
 
-                <div className="space-y-2">
-                  {!firebaseUser ? (
-                    <button
-                      type="button"
-                      onClick={() => void signInWithGoogle()}
-                      disabled={!isSuperAdmin || isSigningIn}
-                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-                    >
-                      <LogIn className="w-4 h-4" />
-                      {isSuperAdmin ? 'Sign In with Google to Upload Local Data' : 'Super Admin Sign-In Required'}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void uploadLocalBusinessDataToFirebase()}
-                      disabled={!isSuperAdmin || syncProgress.active}
-                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-                    >
-                      <CloudUpload className="w-4 h-4" />
-                      {syncProgress.active && syncProgress.operation === 'upload'
-                        ? 'Uploading Business Data...'
-                        : `Upload Local Data to Firebase (${summary?.totalBusinessRecords ?? 0} Business Records)`}
-                    </button>
-                  )}
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => void uploadLocalBusinessDataToFirebase()}
+                    disabled={!firebaseUser || !isSuperAdmin || syncProgress.active}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-900 text-white shadow-sm transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <CloudUpload className="w-4 h-4" />
+                    {syncProgress.active && syncProgress.operation === 'upload'
+                      ? 'Uploading Business Data...'
+                      : `Upload Local Only (${summary?.totalBusinessRecords ?? 0} Records)`}
+                  </button>
                 </div>
               </div>
 
@@ -348,47 +490,32 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-100 text-emerald-800">
                       <CloudDownload className="w-3.5 h-3.5" />
-                      Option 2: Manual Restore
+                      Manual Restore / Merge
                     </span>
                     <span className="text-[11px] font-semibold text-emerald-700">
-                      Auto Pre-Restore Local Backup Included
+                      Auto Pre-Restore Backup Included
                     </span>
                   </div>
                   <h4 className="text-sm font-bold text-slate-900">
-                    Restore Data from Firebase
+                    Restore / Merge Data from Firebase
                   </h4>
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    Downloads your synchronized business transactions from Firebase and merges them
-                    into Local SQLite inside an atomic transaction. Automatically creates a local
-                    SQLite safety backup first, prevents duplicate invoices, and never overwrites
-                    newer local records.
+                    Downloads cloud batches, creates a verified SQLite backup, and safely merges missing/newer records &amp; tombstones with UUID &amp; foreign-key remapping.
                   </p>
                 </div>
 
                 <div>
-                  {!firebaseUser ? (
-                    <button
-                      type="button"
-                      onClick={() => void signInWithGoogle()}
-                      disabled={!isSuperAdmin || isSigningIn}
-                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-900 text-white shadow-sm transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-                    >
-                      <LogIn className="w-4 h-4" />
-                      {isSuperAdmin ? 'Sign In with Google to Restore Data' : 'Super Admin Sign-In Required'}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setShowRestoreConfirmModal(true)}
-                      disabled={!isSuperAdmin || syncProgress.active}
-                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-                    >
-                      <CloudDownload className="w-4 h-4" />
-                      {syncProgress.active && syncProgress.operation === 'restore'
-                        ? 'Restoring Business Data...'
-                        : 'Restore Data from Firebase'}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowRestoreConfirmModal(true)}
+                    disabled={!firebaseUser || !isSuperAdmin || syncProgress.active}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <CloudDownload className="w-4 h-4" />
+                    {syncProgress.active && syncProgress.operation === 'restore'
+                      ? 'Restoring Business Data...'
+                      : 'Restore / Merge from Firebase'}
+                  </button>
                 </div>
               </div>
             </div>
@@ -459,7 +586,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
           </div>
         )}
 
-        {/* TAB 3: VIEW LAST SUCCESSFUL SYNC */}
+        {/* TAB 2: VIEW LAST SUCCESSFUL SYNC */}
         {activeTab === 'last_sync' && (
           <div className="space-y-4">
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
@@ -493,7 +620,9 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
                 <div className="p-3 rounded-lg bg-white border border-slate-200">
                   <div className="text-slate-500">Last Operation Direction</div>
                   <div className="font-bold text-slate-900 mt-1 uppercase">
-                    {localSyncStatus?.lastSyncDirection === 'upload'
+                    {localSyncStatus?.lastSyncDirection === 'two_way_sync'
+                      ? 'Two-Way Safe Merge + Upload'
+                      : localSyncStatus?.lastSyncDirection === 'upload'
                       ? 'Uploaded Local -> Firebase'
                       : localSyncStatus?.lastSyncDirection === 'restore'
                       ? 'Restored Firebase -> Local'
@@ -501,10 +630,12 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-white border border-slate-200">
-                  <div className="text-slate-500">Synchronized Business Records</div>
-                  <div className="font-bold text-slate-900 mt-1">
-                    {localSyncStatus?.lastSyncRecordCount ?? 0} records (
-                    {localSyncStatus?.lastSyncBatchCount ?? 0} batches)
+                  <div className="text-slate-500">Breakdown (Up / Down / Del / Confl)</div>
+                  <div className="font-bold text-slate-900 mt-1 font-mono">
+                    {localSyncStatus?.lastUploadedCount ?? 0} /{' '}
+                    {localSyncStatus?.lastDownloadedCount ?? 0} /{' '}
+                    {localSyncStatus?.lastDeletedCount ?? 0} /{' '}
+                    {localSyncStatus?.lastConflictCount ?? 0}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-white border border-slate-200">
@@ -561,7 +692,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
           </div>
         )}
 
-        {/* TAB 4: VIEW SYNC STATUS & LEDGER RECONCILIATION */}
+        {/* TAB 3: VIEW SYNC STATUS & LEDGER RECONCILIATION */}
         {activeTab === 'sync_status' && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
@@ -673,7 +804,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
           </div>
         )}
 
-        {/* TAB 5: VIEW SYNC ERRORS */}
+        {/* TAB 4: VIEW SYNC ERRORS */}
         {activeTab === 'sync_errors' && (
           <div className="space-y-4">
             <div className="flex items-center justify-between">
@@ -757,7 +888,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
         )}
       </div>
 
-      {/* Explicit Confirmation Modal for Option 2: Restore Data from Firebase */}
+      {/* Explicit Confirmation Modal for Manual Restore from Firebase */}
       {showRestoreConfirmModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl border border-slate-200 space-y-4">
@@ -768,7 +899,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
                 </div>
                 <div>
                   <h4 className="text-sm font-bold text-slate-900">
-                    Confirm Manual Restore from Firebase
+                    Confirm Manual Restore / Merge from Firebase
                   </h4>
                   <p className="text-xs text-slate-500">
                     Safe Atomic Restoration into Local SQLite
@@ -796,7 +927,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
                   Verify SHA-256 checksums of all downloaded Firebase business transaction batches.
                 </li>
                 <li>
-                  Preserve all existing newer local transactions and prevent duplicate invoices.
+                  Match records by permanent UUID &amp; natural keys, remapping cross-device IDs accurately.
                 </li>
                 <li>
                   Recalculate all customer, supplier, cash, bank, and general ledger balances.
@@ -818,7 +949,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm cursor-pointer"
               >
                 <CloudDownload className="w-4 h-4" />
-                Create Safety Backup &amp; Restore Now
+                Create Safety Backup &amp; Merge Now
               </button>
             </div>
           </div>

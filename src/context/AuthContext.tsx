@@ -54,7 +54,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     checkStatus();
 
+    const clearActiveInvoiceDrafts = () => {
+      try {
+        localStorage.removeItem('ams_sales_invoice_active_draft');
+        localStorage.removeItem('ams_active_sales_invoice_draft_v2');
+        localStorage.removeItem('ams_active_purchase_draft');
+        localStorage.removeItem('ams_active_purchase_draft_v2');
+      } catch {
+        // ignore
+      }
+    };
+
     const handleSessionExpired = () => {
+      clearActiveInvoiceDrafts();
       setUser(null);
       setPermissions({});
       setIsAuthenticated(false);
@@ -83,6 +95,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {
       // Ignore network errors on logout
     } finally {
+      try {
+        localStorage.removeItem('ams_sales_invoice_active_draft');
+        localStorage.removeItem('ams_active_sales_invoice_draft_v2');
+        localStorage.removeItem('ams_active_purchase_draft');
+        localStorage.removeItem('ams_active_purchase_draft_v2');
+      } catch {
+        // ignore
+      }
       setUser(null);
       setPermissions({});
       setIsAuthenticated(false);

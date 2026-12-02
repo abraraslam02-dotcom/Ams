@@ -24,6 +24,7 @@ import { VoucherManagementView } from './components/accounting/VoucherManagement
 import { LedgersWorkspaceView } from './components/accounting/LedgersWorkspaceView';
 import { AdvanceTaxAccountingView } from './components/accounting/AdvanceTaxAccountingView';
 import { FinancialReportsView } from './components/accounting/FinancialReportsView';
+import { CommitteeManagementView } from './components/accounting/CommitteeManagementView';
 import {
   QuickAccountShortcutsModal,
   QuickShortcutAction,
@@ -56,6 +57,7 @@ import { api } from './services/api';
 import { offlineSyncManager } from './services/offlineSyncManager';
 import { getInitialLandingTab, hydrateQuickAccessConfig } from './services/quickAccessStorage';
 import { initGlobalDateInputFormatting } from './utils/globalDateDisplay';
+import { getPakistanDateISO } from './utils/formatters';
 import { DatabaseDiagnostics, TableDetail } from './types/database';
 import { HealthResponse, CompanySettings, OperatingModeStatus } from './types/system';
 import {
@@ -331,6 +333,31 @@ function AppContent() {
     try {
       localStorage.removeItem('ams_sales_invoice_active_draft');
       localStorage.removeItem('ams_active_purchase_draft');
+      const todayIso = getPakistanDateISO();
+      const salesDraftRaw = localStorage.getItem('ams_active_sales_invoice_draft_v2');
+      if (salesDraftRaw) {
+        try {
+          const parsedSales = JSON.parse(salesDraftRaw);
+          const draftDate = String(parsedSales?.savedDate || parsedSales?.invoiceDate || '').trim();
+          if (!parsedSales || parsedSales.editingSaleId || draftDate !== todayIso) {
+            localStorage.removeItem('ams_active_sales_invoice_draft_v2');
+          }
+        } catch {
+          localStorage.removeItem('ams_active_sales_invoice_draft_v2');
+        }
+      }
+      const purchaseDraftRaw = localStorage.getItem('ams_active_purchase_draft_v2');
+      if (purchaseDraftRaw) {
+        try {
+          const parsedPurchase = JSON.parse(purchaseDraftRaw);
+          const draftDate = String(parsedPurchase?.savedDate || parsedPurchase?.billDate || '').trim();
+          if (!parsedPurchase || parsedPurchase.editingPurchaseId || draftDate !== todayIso) {
+            localStorage.removeItem('ams_active_purchase_draft_v2');
+          }
+        } catch {
+          localStorage.removeItem('ams_active_purchase_draft_v2');
+        }
+      }
     } catch {
       // ignore
     }
@@ -741,6 +768,8 @@ function AppContent() {
       case 'tax-invoice-history':
       case 'tax-history':
         return { title: 'Invoice Tax History — Advance Tax Audit Trail', crumbs: ['Financial Management', 'Invoice Tax History'] };
+      case 'committee-management':
+        return { title: 'Committee (BC) Management — Daily Installments & Ledger', crumbs: ['Financial Management', 'Committee Management'] };
 
       // F. INVENTORY & WAREHOUSE
       case 'inventory-overview':
@@ -1316,6 +1345,7 @@ function AppContent() {
                   onOpenCashBook={() => handleSelectTab('cash-book-unified')}
                 />
               )}
+              {activeTab === 'committee-management' && <CommitteeManagementView />}
               {(activeTab === 'ledger-customer' || activeTab === 'party-ledger') && (
                 <LedgersWorkspaceView
                   initialTab="customer"

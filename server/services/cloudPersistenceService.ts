@@ -15,13 +15,8 @@ import {
 } from './operatingModeStore.ts';
 import {
   ALLOWED_CONFLICT_TABLES,
-  checkPostgresReachability,
   collectSqliteRecordCounts,
   computeSqliteLogicalFingerprint,
-  getCloudSqlLocationLabel,
-  getCloudSqlStatusSummary,
-  isCloudSqlConfigured,
-  runRelationalBidirectionalSync,
   type ConflictTableRule,
   type PostgresRecordCounts,
 } from './postgresSyncService.ts';
@@ -502,9 +497,9 @@ export function stopCloudPersistenceBackgroundLoop(): void {
 }
 
 export async function syncDatabaseToCloudSQL(_reason = 'manual_sync'): Promise<boolean> {
-  // Obsolete Cloud SQL PostgreSQL sync removed. Local SQLite is primary; Firebase sync is manual via client UI.
+  // Cloud SQL PostgreSQL sync is permanently disabled. Local SQLite is primary; Firebase Manual Sync is sole cloud sync.
   checkpointDatabaseWal();
-  return true;
+  return false;
 }
 
 export async function resetCloudPersistenceState(_reason = 'master_reset'): Promise<void> {
@@ -512,8 +507,8 @@ export async function resetCloudPersistenceState(_reason = 'master_reset'): Prom
 }
 
 /**
- * Manual Sync Now handler called by Super Admin Operating Mode & Sync endpoints.
- * Flushes local SQLite WAL and prepares local business transactions for manual Firebase sync.
+ * Local SQLite checkpoint & Firebase sync status check called by Operating Mode endpoints.
+ * Actual cloud upload/merge happens strictly through Super Admin Manual Firebase Sync.
  */
 export async function runConflictAwareBidirectionalCloudSync(options: {
   lastSyncedAt: string | null;
@@ -529,16 +524,18 @@ export async function runConflictAwareBidirectionalCloudSync(options: {
   const effectiveLastSyncAt = lastSyncAt || persisted.lastSuccessfulCloudSyncAt || options.lastSyncedAt || null;
   const unresolvedCount = getUnresolvedConflictsCountLocal();
 
-  if (pendingCount > 0 || !effectiveLastSyncAt) {
+  const hasPending = pendingCount > 0 || Boolean(options.hasLocalPendingChanges);
+
+  if (hasPending || !effectiveLastSyncAt || unresolvedCount > 0) {
     return {
       status: 'Pending',
       reachable: true,
       mergedFromCloud: 0,
       updatedFromCloud: 0,
-      conflictsDetected: 0,
+      conflictsDetected: unresolvedCount,
       unresolvedConflictsCount: unresolvedCount,
       cloudVersionSeq: lastVersionSeq,
-      message: `Local SQLite checkpointed (${counts.items} items, ${counts.sales} sales, ${counts.purchases} purchases, ${counts.accounts} accounts). ${pendingCount} local change(s) still require Super Admin Manual Firebase Sync to upload to cloud.`,
+      message: `Local SQLite WAL checkpointed (${counts.items} items, ${counts.sales} sales, ${counts.purchases} purchases, ${counts.accounts} accounts). ${pendingCount} pending change(s), ${unresolvedCount} unresolved conflict(s). Use Manual Firebase Cloud Sync below to sync with Firestore.`,
       error: null,
       quotaExhausted: false,
     };
@@ -550,9 +547,9 @@ export async function runConflictAwareBidirectionalCloudSync(options: {
     mergedFromCloud: 0,
     updatedFromCloud: 0,
     conflictsDetected: 0,
-    unresolvedConflictsCount: unresolvedCount,
+    unresolvedConflictsCount: 0,
     cloudVersionSeq: lastVersionSeq,
-    message: `Local SQLite Primary Database verified and checkpointed (${counts.items} items, ${counts.sales} sales, ${counts.purchases} purchases, ${counts.accounts} accounts) by ${options.initiatedBy || 'Super Admin'}. All queued changes are already synchronized with Firebase.`,
+    message: `Local SQLite Primary Database verified (${counts.items} items, ${counts.sales} sales, ${counts.purchases} purchases, ${counts.accounts} accounts) by ${options.initiatedBy || 'Super Admin'}. No pending local changes since last Firebase Manual Sync (${effectiveLastSyncAt}).`,
     error: null,
     quotaExhausted: false,
   };

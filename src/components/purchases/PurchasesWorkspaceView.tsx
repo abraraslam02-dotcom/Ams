@@ -54,7 +54,7 @@ import {
 } from '../../types/purchase';
 import { api } from '../../services/api';
 import { offlineStorage } from '../../services/offlineStorage';
-import { formatPKR, formatAppDate, formatDateRange, getPakistanDateISO } from '../../utils/formatters';
+import { formatPKR, formatAppDate, formatDateRange, getPakistanDateISO, getPakistanDateParts } from '../../utils/formatters';
 import {
   findExactBarcodeOrCodeMatch,
   prepareItemIndex,
@@ -263,9 +263,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   const [returns, setReturns] = useState<PurchaseReturn[]>([]);
   const [batches, setBatches] = useState<BatchInventoryItem[]>([]);
   const [nextPurchaseNo, setNextPurchaseNo] = useState(() => {
-    const d = new Date();
+    const pk = getPakistanDateParts();
     const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
-    return `PI-001-${String(d.getDate()).padStart(2, '0')}-${months[d.getMonth()]}-${d.getFullYear()}`;
+    return `PI-001-${String(pk.day).padStart(2, '0')}-${months[pk.month - 1] || 'JAN'}-${pk.year}`;
   });
   const [nextReturnNo, setNextReturnNo] = useState('PRN-2026-0001');
   const [loading, setLoading] = useState(false);
@@ -281,9 +281,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     editingPurchaseIdRef.current = editingPurchaseId;
   }, [editingPurchaseId]);
   const [billNumber, setBillNumber] = useState(() => {
-    const d = new Date();
+    const pk = getPakistanDateParts();
     const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
-    return `PI-001-${String(d.getDate()).padStart(2, '0')}-${months[d.getMonth()]}-${d.getFullYear()}`;
+    return `PI-001-${String(pk.day).padStart(2, '0')}-${months[pk.month - 1] || 'JAN'}-${pk.year}`;
   });
   const [billDate, setBillDate] = useState(getPakistanDateISO());
   const [supplierId, setSupplierId] = useState<string>('');
@@ -640,13 +640,22 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     };
   }, [subTab, purchaseViewMode, recalculateDatasheetRowCapacity, formError, formSuccess, isTaxOverridden]);
 
-  // Restore Active Draft from localStorage on initial mount (just like SalesInvoiceDatasheet)
+  // Restore unsaved same-day Active Draft from localStorage on initial mount (just like SalesInvoiceDatasheet)
   useEffect(() => {
     try {
+      const todayIso = getPakistanDateISO();
       const savedDraft = localStorage.getItem(ACTIVE_PURCHASE_DRAFT_KEY);
       if (savedDraft) {
         const parsed = JSON.parse(savedDraft);
-        if (parsed && Array.isArray(parsed.lines) && parsed.lines.some((l: any) => l.item_id > 0)) {
+        const draftDate = String(parsed?.savedDate || parsed?.billDate || '').trim();
+        const isStaleOrDbBacked =
+          !parsed ||
+          Boolean(parsed.editingPurchaseId) ||
+          draftDate !== todayIso ||
+          String(parsed.billDate || '').trim() !== todayIso;
+        if (isStaleOrDbBacked) {
+          localStorage.removeItem(ACTIVE_PURCHASE_DRAFT_KEY);
+        } else if (Array.isArray(parsed.lines) && parsed.lines.some((l: any) => l.item_id > 0)) {
           setLines(
             ensureMinimumPurchaseRows(
               parsed.lines,
@@ -657,7 +666,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
           if (parsed.supplierId) setSupplierId(String(parsed.supplierId));
           if (parsed.supplierInvoiceNumber) setSupplierInvoiceNumber(String(parsed.supplierInvoiceNumber));
           if (parsed.supplierFilerStatus) setSupplierFilerStatus(parsed.supplierFilerStatus);
-          if (parsed.billDate) setBillDate(String(parsed.billDate));
+          setBillDate(todayIso);
           if (parsed.paymentMode) setPaymentMode(parsed.paymentMode);
           if (parsed.notes) setNotes(String(parsed.notes));
           if (parsed.invoiceDiscountPercent) setInvoiceDiscountPercent(Number(parsed.invoiceDiscountPercent));
@@ -680,13 +689,23 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
 
   // Persist Active Draft to localStorage whenever lines or header fields change
   useEffect(() => {
-    if (!draftRestored || editingPurchaseId) return;
+    if (!draftRestored) return;
+    if (editingPurchaseId) {
+      try {
+        localStorage.removeItem(ACTIVE_PURCHASE_DRAFT_KEY);
+      } catch {
+        // ignore
+      }
+      return;
+    }
     try {
       const hasItems = lines.some((l) => l.item_id > 0);
       if (hasItems || supplierInvoiceNumber || notes || paidAmountManuallyEdited) {
         localStorage.setItem(
           ACTIVE_PURCHASE_DRAFT_KEY,
           JSON.stringify({
+            savedDate: getPakistanDateISO(),
+            editingPurchaseId: null,
             lines,
             supplierId,
             supplierInvoiceNumber,
@@ -927,12 +946,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     return () => window.removeEventListener('ams-sync-completed', handleSyncDone);
   }, [fetchHeldPurchases]);
 
-  // Automatically update next read-only Purchase Invoice Number when billDate changes on a new or held/draft invoice
+  // Automatically update next read-only Purchase Invoice Number when billDate changes ONLY for unsaved new purchases
   useEffect(() => {
-    const isCompletedEdit =
-      Boolean(editingPurchaseId) &&
-      String(editingPurchaseStatus || '').trim().toLowerCase() === 'completed';
-    if (isCompletedEdit) return;
+    if (editingPurchaseId) return;
     let active = true;
     api
       .getNextPurchaseNumbers(billDate)
@@ -3689,6 +3705,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   };
 
   const resetInvoiceForm = async () => {
+    const todayIso = getPakistanDateISO();
     try {
       localStorage.removeItem(ACTIVE_PURCHASE_DRAFT_KEY);
     } catch {
@@ -3697,6 +3714,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     editingPurchaseIdRef.current = null;
     setEditingPurchaseId(null);
     setEditingPurchaseStatus(null);
+    setBillDate(todayIso);
     setSupplierId('');
     setSupplierSearchQuery('');
     setSupplierFilerStatus('Filer');
@@ -3725,7 +3743,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       supplierSearchInputRef.current?.select?.();
     }, 40);
     try {
-      const nums = await api.getNextPurchaseNumbers(billDate);
+      const nums = await api.getNextPurchaseNumbers(todayIso);
       setBillNumber(nums.nextPurchaseNumber);
       setSupplierInvoiceNumber(nums.nextPurchaseNumber);
       setNextPurchaseNo(nums.nextPurchaseNumber);
@@ -3791,20 +3809,24 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       const uniqueRawItems = deduplicatePurchaseDetailRows(rawItems, Number(p.id));
 
       const resumedDate = p.bill_date || getPakistanDateISO();
-      const nextPreviewRes = await api
-        .getNextPurchaseNumbers(resumedDate)
-        .catch(() => ({ nextPurchaseNumber: p.bill_number || '' }));
+      const existingBillNo = String(p.bill_number || '').trim();
+      const resolvedBillNo = existingBillNo
+        ? existingBillNo
+        : (
+            await api
+              .getNextPurchaseNumbers(resumedDate)
+              .catch(() => ({ nextPurchaseNumber: '' }))
+          ).nextPurchaseNumber || '';
       if (loadSeq !== purchaseLoadReqSeqRef.current) return;
-      const livePreviewNo = nextPreviewRes.nextPurchaseNumber || p.bill_number || '';
 
       editingPurchaseIdRef.current = Number(p.id);
       setEditingPurchaseId(Number(p.id));
-      setEditingPurchaseStatus('held');
-      setBillNumber(livePreviewNo);
+      setEditingPurchaseStatus(String(p.status || 'held').trim().toLowerCase());
+      setBillNumber(resolvedBillNo);
       setSupplierInvoiceNumber(
         !p.supplier_invoice_number ||
           /^(PI-|Inv-|PUR-|HLD-|HOLD-|DRF-|DRAFT-)/i.test(String(p.supplier_invoice_number).trim())
-          ? livePreviewNo
+          ? resolvedBillNo
           : p.supplier_invoice_number
       );
       setBillDate(resumedDate);

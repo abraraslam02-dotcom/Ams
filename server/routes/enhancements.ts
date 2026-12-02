@@ -31,7 +31,6 @@ import {
   evaluateLineOfferAndPartyDiscount,
 } from '../services/fifoAndOfferEngine.ts';
 import {
-  syncDatabaseToCloudSQL,
   resetCloudPersistenceState,
 } from '../services/cloudPersistenceService.ts';
 

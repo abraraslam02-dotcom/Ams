@@ -219,6 +219,74 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SyncLock": {
+      "title": "SyncLock",
+      "description": "Distributed per-store manual sync mutex lock preventing simultaneous multi-device overwrites.",
+      "type": "object",
+      "properties": {
+        "lockId": {
+          "type": "string",
+          "description": "Unique lock identifier (3 to 128 chars)."
+        },
+        "storeId": {
+          "type": "string",
+          "description": "Parent store ID matching the /stores/{storeId} path."
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the operator holding the lock."
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Client device identifier holding the lock (3 to 128 chars)."
+        },
+        "operation": {
+          "type": "string",
+          "enum": ["upload", "restore", "two_way_sync"],
+          "description": "Sync operation currently holding the mutex."
+        },
+        "lockedBy": {
+          "type": "string",
+          "description": "Operator email or username holding the lock (1 to 150 chars)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "released"],
+          "description": "Current mutex lock state."
+        },
+        "acquiredAtMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds when lock was acquired."
+        },
+        "expiresAtMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds when lock expires."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "lockId",
+        "storeId",
+        "ownerUid",
+        "deviceId",
+        "operation",
+        "lockedBy",
+        "status",
+        "acquiredAtMs",
+        "expiresAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -251,6 +319,12 @@
         "$ref": "#/entities/BusinessSyncBatch"
       },
       "description": "Manual business transaction sync batches gated by parent store ownership."
+    },
+    "/stores/{storeId}/syncLocks/{lockId}": {
+      "schema": {
+        "$ref": "#/entities/SyncLock"
+      },
+      "description": "Per-store manual sync mutex lock gated by parent store ownership."
     }
   }
 }

@@ -413,10 +413,49 @@ export function getDatabase(): Database.Database {
       wasDatabaseCreatedOnBoot = true;
     }
 
+    // Auto-Recovery on Republish/Boot if db is missing or empty:
+    // Search backup directories for the newest valid .db backup and restore it automatically!
+    if (dbMissingBeforeOpen || !fs.existsSync(config.databasePath) || fs.statSync(config.databasePath).size < 4096) {
+      try {
+        const backupDirs = Array.from(
+          new Set([config.primaryBackupDir, path.join(path.dirname(config.databasePath), 'backups'), 'data/backups'])
+        );
+        let bestBackupPath: string | null = null;
+        let maxMtime = 0;
+        for (const dir of backupDirs) {
+          if (!dir || !fs.existsSync(dir)) continue;
+          for (const entry of fs.readdirSync(dir)) {
+            if (!entry.endsWith('.db')) continue;
+            const full = path.join(dir, entry);
+            try {
+              const st = fs.statSync(full);
+              if (st.isFile() && st.size > 4096 && st.mtimeMs > maxMtime) {
+                const probe = new Database(full, { readonly: true });
+                const check = String(probe.pragma('integrity_check', { simple: true }) || '').toLowerCase();
+                const hasItems = probe.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").get();
+                probe.close();
+                if (check === 'ok' && hasItems) {
+                  maxMtime = st.mtimeMs;
+                  bestBackupPath = full;
+                }
+              }
+            } catch {}
+          }
+        }
+        if (bestBackupPath) {
+          fs.copyFileSync(bestBackupPath, config.databasePath);
+          wasDatabaseCreatedOnBoot = false;
+          console.log(`[AMS Auto-Recovery] Automatically restored latest verified backup on boot/republish from ${bestBackupPath} to ${config.databasePath}`);
+        }
+      } catch (recoveryErr) {
+        console.warn('[AMS Auto-Recovery] Automatic backup recovery scan encountered an issue:', recoveryErr);
+      }
+    }
+
     // In development/test only, seed runtime database from data/ams_medical.db if not yet initialized.
     // In production, NEVER silently copy a local seed/old file over a missing runtime DB — hydrate strictly from current active cloud DB or block with error.
     if (
-      dbMissingBeforeOpen &&
+      !fs.existsSync(config.databasePath) &&
       config.envScope !== 'production' &&
       config.seedDatabasePath &&
       config.seedDatabasePath !== config.databasePath &&

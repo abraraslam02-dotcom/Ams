@@ -2376,3 +2376,36 @@ export const amsCloudSyncMeta = pgTable("ams_cloud_sync_meta", {
   updatedBy: text("updated_by"),
   summaryJson: text("summary_json"),
 });
+
+export const committees = pgTable("committees", {
+  id: serial("id").primaryKey(),
+  committeeNumber: text("committee_number"),
+  committeeName: text("committee_name"),
+  dailyInstallment: doublePrecision("daily_installment"),
+  startDate: text("start_date"),
+  totalCommitteeAmount: doublePrecision("total_committee_amount"),
+  expectedDurationDays: integer("expected_duration_days"),
+  expectedReceivingDate: text("expected_receiving_date"),
+  description: text("description"),
+  paymentAccountId: integer("payment_account_id"),
+  paymentAccountName: text("payment_account_name"),
+  totalDeposited: doublePrecision("total_deposited"),
+  totalReceived: doublePrecision("total_received"),
+  status: text("status"),
+  createdAt: text("created_at"),
+  updatedAt: text("updated_at"),
+});
+
+export const committeeTransactions = pgTable("committee_transactions", {
+  id: serial("id").primaryKey(),
+  committeeId: integer("committee_id"),
+  transactionType: text("transaction_type"),
+  transactionDate: text("transaction_date"),
+  amount: doublePrecision("amount"),
+  accountId: integer("account_id"),
+  accountName: text("account_name"),
+  voucherId: integer("voucher_id"),
+  voucherNumber: text("voucher_number"),
+  remarks: text("remarks"),
+  createdAt: text("created_at"),
+});

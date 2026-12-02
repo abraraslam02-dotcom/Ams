@@ -183,6 +183,10 @@ async function clearActiveAuthSession(): Promise<void> {
   try {
     sessionStorage.removeItem(ACTIVE_TAB_SESSION_KEY);
     localStorage.removeItem(ACTIVE_AUTH_SESSION_KEY);
+    localStorage.removeItem('ams_sales_invoice_active_draft');
+    localStorage.removeItem('ams_active_sales_invoice_draft_v2');
+    localStorage.removeItem('ams_active_purchase_draft');
+    localStorage.removeItem('ams_active_purchase_draft_v2');
   } catch {
     // ignore
   }
@@ -4460,10 +4464,22 @@ export const api = {
     const recordKey = String(existing?.client_tx_id || opTxId);
     const existingQueueEntry = await offlineStorage.get<any>('sync_queue', opTxId).catch(() => undefined);
 
+    const normalizedUpdateStatus = String(payload.status || existing?.status || '').trim().toLowerCase();
+    const isHeldOrDraftUpdate = ['draft', 'held', 'hold', 'on_hold', 'on hold', 'pending', 'temp', 'temporary'].includes(
+      normalizedUpdateStatus
+    );
+    const preservedHeldOrDraftNumber =
+      isHeldOrDraftUpdate &&
+      existing?.invoice_number &&
+      /^(DRF|HLD|HOLD|DRAFT)-/i.test(String(existing.invoice_number).trim())
+        ? String(existing.invoice_number)
+        : payloadWithTx.invoice_number;
+
     // Safeguard #1 & #2: Persist updated invoice locally BEFORE sending PUT
     const preUpdateRecord = {
       ...(existing || {}),
       ...payloadWithTx,
+      invoice_number: preservedHeldOrDraftNumber,
       id,
       server_id: existing?.server_id || (Number(id) > 0 && Number(id) < 1_000_000_000_000 ? Number(id) : existing?.server_id),
       client_tx_id: recordKey,
@@ -4516,6 +4532,7 @@ export const api = {
           ...(existing || {}),
           ...payloadWithTx,
           ...(savedInvoice || {}),
+          invoice_number: savedInvoice?.invoice_number || preservedHeldOrDraftNumber,
           id: canonicalId,
           server_id: canonicalId,
           client_tx_id: txKey,
@@ -6902,6 +6919,61 @@ export const api = {
       entries: [],
       summary: { openingBalance: 0, totalDeposits: 0, totalWithdrawals: 0, closingBalance: 0 },
     };
+  },
+
+  async findDuplicateLedgerEntries(params?: {
+    q?: string;
+    accountId?: number | string;
+    startDate?: string;
+    endDate?: string;
+  }) {
+    const query = new URLSearchParams();
+    if (params?.q) query.append('q', params.q);
+    if (params?.accountId) query.append('accountId', String(params.accountId));
+    if (params?.startDate) query.append('startDate', params.startDate);
+    if (params?.endDate) query.append('endDate', params.endDate);
+
+    const res = await authFetch(`/api/accounting/ledgers/duplicates?${query.toString()}`);
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to scan ledgers for duplicate entries.');
+    }
+    return data;
+  },
+
+  async scanCloudBatchesForDuplicateLedgerEntries(payload: {
+    batches: any[];
+    q?: string;
+    accountId?: number | string;
+    startDate?: string;
+    endDate?: string;
+  }) {
+    const res = await authFetch('/api/accounting/ledgers/duplicates/scan-cloud', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to scan Firebase Cloud batches for duplicate entries.');
+    }
+    return data;
+  },
+
+  async resolveDuplicateLedgerEntries(payload: {
+    duplicateJournalEntryIds?: number[];
+    runAutoReconcile?: boolean;
+  }) {
+    const res = await authFetch('/api/accounting/ledgers/duplicates/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to resolve duplicate ledger entries.');
+    }
+    return data;
   },
 
   async getAdvanceTaxAccounting(params?: {
@@ -11955,4 +12027,38 @@ export const api = {
       voucher_number: voucherNo,
     };
   },
+
+  async getCommittees(): Promise<any> {
+    const res = await authFetch('/api/committees');
+    return await parseJsonSafe(res);
+  },
+  async addCommittee(payload: any): Promise<any> {
+    const res = await authFetch('/api/committees', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async recordCommitteePayment(payload: any): Promise<any> {
+    const res = await authFetch('/api/committees/payment', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async recordCommitteeReceive(payload: any): Promise<any> {
+    const res = await authFetch('/api/committees/receive', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async getCommitteeLedger(committeeId: number): Promise<any> {
+    const res = await authFetch(`/api/committees/${committeeId}/ledger`);
+    return await parseJsonSafe(res);
+  },
 };
+

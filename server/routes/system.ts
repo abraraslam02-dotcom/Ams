@@ -22,7 +22,6 @@ import {
 import {
   getCloudPersistenceStatus,
   runPreDeploymentSafetyChecks,
-  syncDatabaseToCloudSQL,
   reconnectToCurrentDatabase,
 } from '../services/cloudPersistenceService.ts';
 import { isOfflineOperatingMode } from '../services/operatingModeStore.ts';
@@ -49,6 +48,9 @@ import {
   recordFirebaseSyncResult,
   clearFirebaseSyncErrors,
   restoreBusinessTransactionsFromFirebase,
+  getFirebaseSyncLockState,
+  acquireFirebaseSyncLock,
+  releaseFirebaseSyncLock,
 } from '../services/firebaseManualSyncService.ts';
 
 export const systemRouter = Router();
@@ -189,15 +191,21 @@ systemRouter.get('/deployment-safety', async (_req: Request, res: Response) => {
 });
 
 /**
- * Immediate Cloud Persistence Flush
+ * Legacy Cloud SQL endpoint redirected cleanly to Firebase Manual Sync status check (no dual PG sync).
  */
-systemRouter.post('/cloud-sync-now', authenticateToken, async (req: Request, res: Response) => {
+systemRouter.post('/cloud-sync-now', authenticateToken, (_req: Request, res: Response) => {
   try {
-    const synced = await syncDatabaseToCloudSQL(`manual_flush_by_${req.user?.username || 'user'}`);
-    const status = getCloudPersistenceStatus();
+    const firebaseStatus = getFirebaseManualSyncStatus();
+    const persistence = getCloudPersistenceStatus();
+    const actuallySynced = firebaseStatus.syncStatus === 'Successful' && firebaseStatus.pendingLocalChangesCount === 0;
     return res.json({
-      success: synced,
-      cloudPersistence: status,
+      success: actuallySynced,
+      syncStatus: firebaseStatus.syncStatus,
+      pendingLocalChangesCount: firebaseStatus.pendingLocalChangesCount,
+      message:
+        'Cloud SQL sync is disabled. Firebase Manual Sync is the authoritative cloud sync engine — use the Firebase Manual Sync panel to synchronize.',
+      cloudPersistence: persistence,
+      firebaseSyncStatus: firebaseStatus,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -3585,6 +3593,58 @@ systemRouter.get(
 );
 
 /**
+ * POST /api/system/firebase-sync/lock
+ * Acquires the single-flight server sync mutex lock before starting multi-step upload or two-way sync.
+ */
+systemRouter.post(
+  '/firebase-sync/lock',
+  authenticateToken,
+  requireRole(['Super Admin']),
+  (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const operation = String(req.body?.operation || 'two_way_sync').slice(0, 64);
+      const lockId = req.body?.lockId ? String(req.body.lockId).slice(0, 128) : undefined;
+      const lock = acquireFirebaseSyncLock({
+        operation,
+        owner: req.user?.username || 'Super Admin',
+        lockId,
+      });
+      return res.json({ success: true, lock });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(409).json({
+        success: false,
+        locked: true,
+        error: msg,
+      });
+    }
+  }
+);
+
+/**
+ * POST /api/system/firebase-sync/unlock
+ * Releases the server sync mutex lock when an upload or two-way sync finishes or aborts.
+ */
+systemRouter.post(
+  '/firebase-sync/unlock',
+  authenticateToken,
+  requireRole(['Super Admin']),
+  (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const lockId = req.body?.lockId ? String(req.body.lockId) : undefined;
+      const released = releaseFirebaseSyncLock(lockId);
+      return res.json({
+        success: released,
+        lockState: getFirebaseSyncLockState(),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(500).json({ success: false, error: msg });
+    }
+  }
+);
+
+/**
  * GET /api/system/firebase-sync/export
  * Exports strictly business transactions from Local SQLite into checksum-verified batches
  * ready for manual upload to Firebase Firestore (Super Admin ONLY).
@@ -3593,8 +3653,17 @@ systemRouter.get(
   '/firebase-sync/export',
   authenticateToken,
   requireRole(['Super Admin']),
-  (_req: AuthenticatedRequest, res: Response) => {
+  (req: AuthenticatedRequest, res: Response) => {
     try {
+      const callerLockId = typeof req.query?.lockId === 'string' ? req.query.lockId : undefined;
+      const lockState = getFirebaseSyncLockState();
+      if (lockState.locked && lockState.lock?.lockId !== callerLockId) {
+        return res.status(409).json({
+          success: false,
+          locked: true,
+          error: `Sync locked by ongoing "${lockState.lock?.operation}" (${lockState.lock?.owner}). Please wait for it to finish.`,
+        });
+      }
       const exported = exportBusinessTransactionsForFirebase();
       return res.json({
         success: true,
@@ -3637,7 +3706,7 @@ systemRouter.post(
 
 /**
  * POST /api/system/firebase-sync/record-result
- * Records the outcome (Successful or Failed) of a manual Firebase upload or restore operation (Super Admin ONLY).
+ * Records the outcome (Successful or Failed) of a manual Firebase upload, restore, or two-way sync (Super Admin ONLY).
  */
 systemRouter.post(
   '/firebase-sync/record-result',
@@ -3646,8 +3715,12 @@ systemRouter.post(
   (req: AuthenticatedRequest, res: Response) => {
     try {
       const body = req.body || {};
-      const operation: 'upload' | 'restore' =
-        body.operation === 'restore' ? 'restore' : 'upload';
+      const operation: 'upload' | 'restore' | 'two_way_sync' =
+        body.operation === 'restore'
+          ? 'restore'
+          : body.operation === 'two_way_sync'
+          ? 'two_way_sync'
+          : 'upload';
       const status: 'Successful' | 'Failed' =
         body.status === 'Failed' ? 'Failed' : 'Successful';
 
@@ -3656,10 +3729,19 @@ systemRouter.post(
         status,
         recordCount: Number(body.recordCount || 0),
         batchCount: Number(body.batchCount || 0),
+        uploadedCount: body.uploadedCount !== undefined ? Number(body.uploadedCount) : undefined,
+        downloadedCount: body.downloadedCount !== undefined ? Number(body.downloadedCount) : undefined,
+        updatedCount: body.updatedCount !== undefined ? Number(body.updatedCount) : undefined,
+        deletedCount: body.deletedCount !== undefined ? Number(body.deletedCount) : undefined,
+        conflictCount: body.conflictCount !== undefined ? Number(body.conflictCount) : undefined,
+        failedCount: body.failedCount !== undefined ? Number(body.failedCount) : undefined,
         syncSessionId: body.syncSessionId ? String(body.syncSessionId) : undefined,
         sha256: body.sha256 ? String(body.sha256) : undefined,
         operator: req.user?.username || 'Super Admin',
-        message: String(body.message || (status === 'Successful' ? 'Manual Firebase sync completed.' : 'Manual Firebase sync failed.')),
+        message: String(
+          body.message ||
+            (status === 'Successful' ? 'Manual Firebase sync completed.' : 'Manual Firebase sync failed.')
+        ),
         errorDetails: body.errorDetails ? String(body.errorDetails) : undefined,
       });
 
@@ -3730,9 +3812,14 @@ systemRouter.post(
         });
       }
 
+      const lockId = req.body?.lockId ? String(req.body.lockId) : undefined;
+      const skipHistoryLog = Boolean(req.body?.skipHistoryLog);
+
       const result = restoreBusinessTransactionsFromFirebase({
         batches,
         initiatedBy: req.user?.username || 'Super Admin',
+        lockId,
+        skipHistoryLog,
       });
 
       return res.json({
@@ -3741,6 +3828,7 @@ systemRouter.post(
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isLockErr = msg.toLowerCase().includes('currently in progress');
       recordFirebaseSyncResult({
         operation: 'restore',
         status: 'Failed',
@@ -3748,7 +3836,7 @@ systemRouter.post(
         message: `Restore from Firebase failed: ${msg}`,
         errorDetails: msg,
       });
-      return res.status(400).json({
+      return res.status(isLockErr ? 409 : 400).json({
         success: false,
         error: msg,
       });

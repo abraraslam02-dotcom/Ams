@@ -15,9 +15,19 @@ import {
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
+  AlertTriangle,
+  CheckCircle2,
+  Trash2,
+  Cloud,
 } from 'lucide-react';
 import { api } from '../../services/api';
-import { DetailedAccountLedger, LedgerEntryRow } from '../../types/accounting';
+import {
+  DetailedAccountLedger,
+  LedgerDuplicateScanResult,
+  LedgerEntryRow,
+} from '../../types/accounting';
+import { useAuth } from '../../context/AuthContext';
+import { useFirebase } from '../../context/FirebaseContext';
 import { PrintDocumentHeader } from '../common/PrintDocumentHeader';
 import { printReportDocument } from '../../utils/printEngine';
 import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
@@ -71,6 +81,19 @@ export const LedgersWorkspaceView: React.FC<LedgersWorkspaceViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [ledger, setLedger] = useState<DetailedAccountLedger | null>(null);
   const [dailyCashSummary, setDailyCashSummary] = useState<any[]>([]);
+  const [dupModalOpen, setDupModalOpen] = useState(false);
+  const [dupSearchQuery, setDupSearchQuery] = useState('');
+  const [dupScope, setDupScope] = useState<'all' | 'selected'>('all');
+  const [dupScanning, setDupScanning] = useState(false);
+  const [dupScanResult, setDupScanResult] = useState<LedgerDuplicateScanResult | null>(null);
+  const [dupSelectedJeIds, setDupSelectedJeIds] = useState<number[]>([]);
+  const [dupConfirmResolve, setDupConfirmResolve] = useState(false);
+  const [dupResolving, setDupResolving] = useState(false);
+  const [dupError, setDupError] = useState<string | null>(null);
+  const [dupSuccessMsg, setDupSuccessMsg] = useState<string | null>(null);
+  const { isSuperAdmin, user } = useAuth();
+  const { firebaseUser, fetchCloudSyncBatchesForInspection } = useFirebase();
+  const canManageDuplicates = isSuperAdmin || user?.role === 'Administrator';
   const printableAreaRef = useRef<HTMLDivElement>(null);
   const searchBoxRef = useRef<HTMLDivElement>(null);
   const ledgerRequestIdRef = useRef<number>(0);
@@ -389,6 +412,163 @@ export const LedgersWorkspaceView: React.FC<LedgersWorkspaceViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const applyScanSelections = (res: LedgerDuplicateScanResult) => {
+    const safeIds: number[] = [];
+    for (const grp of res.groups) {
+      for (const dup of grp.duplicateEntries) {
+        if (dup.safeToRemoveJe && dup.journalEntryId > 0) {
+          safeIds.push(dup.journalEntryId);
+        }
+      }
+    }
+    setDupSelectedJeIds(Array.from(new Set(safeIds)));
+    setDupConfirmResolve(false);
+  };
+
+  const runLocalDuplicateScan = async (overrideQuery?: string) => {
+    setDupScanning(true);
+    setDupError(null);
+    setDupSuccessMsg(null);
+    try {
+      const qVal = overrideQuery !== undefined ? overrideQuery : dupSearchQuery;
+      const res: LedgerDuplicateScanResult = await api.findDuplicateLedgerEntries({
+        q: qVal.trim() || undefined,
+        accountId: dupScope === 'selected' && selectedAccountId ? selectedAccountId : undefined,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+      });
+      setDupScanResult(res);
+      applyScanSelections(res);
+    } catch (err: unknown) {
+      setDupError(err instanceof Error ? err.message : 'Failed to scan ledgers for duplicates.');
+    } finally {
+      setDupScanning(false);
+    }
+  };
+
+  const runCloudDuplicateScan = async () => {
+    if (!firebaseUser) {
+      setDupError('Sign in with your Google Account in Firebase Cloud Sync first to scan cloud snapshots.');
+      return;
+    }
+    setDupScanning(true);
+    setDupError(null);
+    setDupSuccessMsg(null);
+    try {
+      const cloudData = await fetchCloudSyncBatchesForInspection();
+      if (!cloudData || cloudData.batches.length === 0) {
+        setDupError('No Firebase Cloud sync batches found for this store yet.');
+        setDupScanning(false);
+        return;
+      }
+      const res: LedgerDuplicateScanResult = await api.scanCloudBatchesForDuplicateLedgerEntries({
+        batches: cloudData.batches,
+        q: dupSearchQuery.trim() || undefined,
+        accountId: dupScope === 'selected' && selectedAccountId ? selectedAccountId : undefined,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+      });
+      setDupScanResult(res);
+      setDupSelectedJeIds([]);
+      setDupConfirmResolve(false);
+    } catch (err: unknown) {
+      setDupError(
+        err instanceof Error ? err.message : 'Failed to scan Firebase Cloud batches for duplicates.'
+      );
+    } finally {
+      setDupScanning(false);
+    }
+  };
+
+  const handleOpenDuplicatesModal = () => {
+    const initialQ = txSearch.trim();
+    setDupSearchQuery(initialQ);
+    setDupScope('all');
+    setDupError(null);
+    setDupSuccessMsg(null);
+    setDupConfirmResolve(false);
+    setDupModalOpen(true);
+    runLocalDuplicateScan(initialQ);
+  };
+
+  const handleToggleDupJeId = (jeId: number) => {
+    setDupSelectedJeIds((prev) =>
+      prev.includes(jeId) ? prev.filter((id) => id !== jeId) : [...prev, jeId]
+    );
+  };
+
+  const handleResolveSelectedDuplicates = async () => {
+    if (!canManageDuplicates || dupSelectedJeIds.length === 0) return;
+    setDupResolving(true);
+    setDupError(null);
+    setDupSuccessMsg(null);
+    try {
+      const res = await api.resolveDuplicateLedgerEntries({
+        duplicateJournalEntryIds: dupSelectedJeIds,
+        runAutoReconcile: true,
+      });
+      setDupSuccessMsg(
+        res.message ||
+          `Removed ${res.removedJournalEntriesCount || 0} duplicate entries and recalculated ${res.recalculatedAccountIds?.length || 0} account(s).`
+      );
+      setDupConfirmResolve(false);
+      await runLocalDuplicateScan();
+      await loadLedgerData();
+    } catch (err: unknown) {
+      setDupError(err instanceof Error ? err.message : 'Failed to resolve duplicate ledger entries.');
+    } finally {
+      setDupResolving(false);
+    }
+  };
+
+  const handleExportDuplicatesCSV = () => {
+    if (!dupScanResult || dupScanResult.groups.length === 0) return;
+    const headers = [
+      'Source',
+      'Document / Invoice No',
+      'Account Code',
+      'Account Name',
+      'Side',
+      'Reason',
+      'Keep Entry No',
+      'Keep Date',
+      'Duplicate Entry No',
+      'Duplicate Date',
+      'Duplicate Debit (PKR)',
+      'Duplicate Credit (PKR)',
+      'Safe Auto-Clean',
+    ];
+    const rows: string[] = [headers.join(',')];
+    for (const grp of dupScanResult.groups) {
+      for (const dup of grp.duplicateEntries) {
+        rows.push(
+          [
+            `"${dupScanResult.source}"`,
+            `"${grp.documentNumber}"`,
+            `"${grp.accountCode}"`,
+            `"${String(grp.accountName || '').replace(/"/g, '""')}"`,
+            `"${grp.side}"`,
+            `"${String(grp.reason || '').replace(/"/g, '""')}"`,
+            `"${grp.keepEntry.entryNumber}"`,
+            `"${grp.keepEntry.entryDate}"`,
+            `"${dup.entryNumber}"`,
+            `"${dup.entryDate}"`,
+            Number(dup.debitAmount || 0).toFixed(2),
+            Number(dup.creditAmount || 0).toFixed(2),
+            dup.safeToRemoveJe ? '"Yes"' : '"Verify"',
+          ].join(',')
+        );
+      }
+    }
+    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Abrar_Medical_Ledger_Duplicates_${getPakistanDateISO()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="space-y-3">
       {/* Top Navigation & Ledger Mode Selector */}
@@ -499,6 +679,15 @@ export const LedgersWorkspaceView: React.FC<LedgersWorkspaceViewProps> = ({
               }}
             />
           )}
+          <button
+            type="button"
+            onClick={handleOpenDuplicatesModal}
+            className="px-2.5 py-1.5 text-xs font-bold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded flex items-center gap-1.5 cursor-pointer"
+            title="Scan Ledgers for duplicate entries like SI-001-30-NOV-2026"
+          >
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-700" />
+            Find Duplicates
+          </button>
           <button
             type="button"
             onClick={handleExportCSV}
@@ -1187,6 +1376,405 @@ export const LedgersWorkspaceView: React.FC<LedgersWorkspaceViewProps> = ({
       )}
       </div>
       </ReportZoomWrapper>
+
+      {/* Find Duplicate Ledger Entries Modal */}
+      {dupModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 print:hidden">
+          <div className="bg-white border border-slate-200 rounded-xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
+            {/* Modal Header */}
+            <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400" />
+                <div>
+                  <h3 className="text-sm font-bold">
+                    Ledger Duplicate Entry Scanner (Invoices, Bills &amp; Vouchers)
+                  </h3>
+                  <p className="text-[11px] text-slate-300">
+                    Detects duplicate postings like SI-001-30-NOV-2026 on the same account side while preserving valid invoice + payment receipt pairs.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDupModalOpen(false)}
+                className="p-1 rounded hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Search & Scan Controls */}
+            <div className="p-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-end gap-2 text-xs">
+              <div className="flex-1 min-w-[230px]">
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Search Invoice / Voucher No or Account (Optional)
+                </label>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={dupSearchQuery}
+                    onChange={(e) => setDupSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') runLocalDuplicateScan();
+                    }}
+                    placeholder="e.g. SI-001-30-NOV-2026 (blank = scan ALL ledgers)"
+                    className="w-full pl-8 pr-7 py-1.5 border border-slate-300 rounded bg-white font-mono text-xs focus:border-emerald-600 focus:ring-1 focus:ring-emerald-600 outline-none"
+                  />
+                  {dupSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDupSearchQuery('');
+                        runLocalDuplicateScan('');
+                      }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="w-52">
+                <label className="block font-semibold text-slate-700 mb-1">Scan Scope</label>
+                <select
+                  value={dupScope}
+                  onChange={(e) => setDupScope(e.target.value as 'all' | 'selected')}
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white font-semibold"
+                >
+                  <option value="all">All Accounts Across Store</option>
+                  <option value="selected" disabled={!selectedAccountId}>
+                    Current Selected Account Only
+                  </option>
+                </select>
+              </div>
+
+              <button
+                type="button"
+                disabled={dupScanning}
+                onClick={() => runLocalDuplicateScan()}
+                className="px-3 py-1.5 rounded bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${dupScanning ? 'animate-spin' : ''}`} />
+                Scan Local DB
+              </button>
+
+              <button
+                type="button"
+                disabled={dupScanning}
+                onClick={runCloudDuplicateScan}
+                className="px-3 py-1.5 rounded bg-sky-700 hover:bg-sky-800 disabled:opacity-60 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                title={
+                  firebaseUser
+                    ? 'Inspect Firebase Cloud Sync batches for duplicate ledger entries'
+                    : 'Sign in with Google on Firebase Cloud panel first'
+                }
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                Scan Firebase Cloud
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="flex-1 overflow-y-auto p-3 space-y-3">
+              {dupError && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+                  {dupError}
+                </div>
+              )}
+              {dupSuccessMsg && (
+                <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" />
+                  <span>{dupSuccessMsg}</span>
+                </div>
+              )}
+
+              {dupScanResult && (
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs">
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-2">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Source</div>
+                    <div className="font-bold text-slate-900 mt-0.5">
+                      {dupScanResult.source === 'firebase_cloud' ? 'Firebase Cloud' : 'Local SQLite'}
+                    </div>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-2">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Scanned Lines</div>
+                    <div className="font-mono font-bold text-slate-900 mt-0.5">
+                      {dupScanResult.scannedLinesCount} ({dupScanResult.scannedAccountsCount} Accts)
+                    </div>
+                  </div>
+                  <div className="bg-amber-50 border border-amber-200 rounded-lg p-2">
+                    <div className="text-[10px] font-bold uppercase text-amber-700">Duplicate Groups</div>
+                    <div className="font-mono font-extrabold text-amber-900 mt-0.5">
+                      {dupScanResult.totalGroupsFound}
+                    </div>
+                  </div>
+                  <div className="bg-rose-50 border border-rose-200 rounded-lg p-2">
+                    <div className="text-[10px] font-bold uppercase text-rose-700">Extra Entries</div>
+                    <div className="font-mono font-extrabold text-rose-900 mt-0.5">
+                      {dupScanResult.totalDuplicateRowsFound}
+                    </div>
+                  </div>
+                  <div className="bg-white border border-slate-200 rounded-lg p-2">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Excess Debit</div>
+                    <div className="font-mono font-bold text-emerald-700 mt-0.5">
+                      Rs. {dupScanResult.totalExcessDebit.toLocaleString('en-PK', { minimumFractionDigits: 2 })}
+                    </div>
+                  </div>
+                  <div className="bg-white border border-slate-200 rounded-lg p-2">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Excess Credit</div>
+                    <div className="font-mono font-bold text-rose-700 mt-0.5">
+                      Rs. {dupScanResult.totalExcessCredit.toLocaleString('en-PK', { minimumFractionDigits: 2 })}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {dupScanning ? (
+                <div className="py-10 text-center text-xs text-slate-500">
+                  Scanning journal entries, invoice links, and ledger postings...
+                </div>
+              ) : dupScanResult && dupScanResult.groups.length === 0 ? (
+                <div className="py-10 px-4 text-center bg-emerald-50/70 border border-emerald-200 rounded-lg">
+                  <CheckCircle2 className="w-8 h-8 text-emerald-700 mx-auto mb-2" />
+                  <div className="text-sm font-bold text-emerald-900">
+                    No Duplicate Ledger Entries Found
+                  </div>
+                  <p className="text-xs text-emerald-800 mt-1">
+                    {dupSearchQuery.trim()
+                      ? `No duplicate entries matched "${dupSearchQuery.trim()}" across ${dupScanResult.scannedLinesCount} posted ledger entries.`
+                      : `All ${dupScanResult.scannedLinesCount} posted ledger entries across ${dupScanResult.scannedAccountsCount} account(s) have no duplicate invoice/voucher postings.`}
+                  </p>
+                </div>
+              ) : (
+                dupScanResult?.groups.map((grp) => (
+                  <div
+                    key={grp.groupKey}
+                    className="border border-slate-300 rounded-lg overflow-hidden bg-white shadow-xs"
+                  >
+                    <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded bg-slate-900 text-white font-mono font-bold">
+                          {grp.documentNumber}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded font-bold text-[10px] uppercase ${
+                            grp.severity === 'exact'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {grp.side} • {grp.duplicateCount}x Posted
+                        </span>
+                        <span className="font-bold text-slate-900">
+                          {grp.accountCode} — {grp.accountName}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-bold text-rose-700">
+                          Excess: Rs. {grp.excessAmount.toLocaleString('en-PK', { minimumFractionDigits: 2 })}
+                        </span>
+                        {grp.accountId > 0 && dupScanResult.source === 'local_sqlite' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const targetTab: LedgerWorkspaceTab =
+                                grp.accountGroup === 'Supplier'
+                                  ? 'supplier'
+                                  : grp.accountGroup === 'Cash in Hand'
+                                  ? 'cash-book'
+                                  : grp.accountGroup === 'Bank'
+                                  ? 'bank-book'
+                                  : grp.accountGroup === 'Customer'
+                                  ? 'customer'
+                                  : 'general';
+                              setActiveTab(targetTab);
+                              setSelectedAccountId(String(grp.accountId));
+                              setTxSearch(grp.documentNumber);
+                              setDupModalOpen(false);
+                            }}
+                            className="px-2 py-1 rounded bg-white hover:bg-slate-50 border border-slate-300 text-[11px] font-bold text-slate-800 cursor-pointer"
+                          >
+                            Open Ledger
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="px-3 py-1.5 bg-amber-50/50 border-b border-slate-200 text-[11px] text-slate-700">
+                      {grp.reason}
+                    </div>
+
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 text-[10px] uppercase text-slate-600 border-b border-slate-200">
+                          <th className="px-2.5 py-1.5 w-10 text-center">Pick</th>
+                          <th className="px-2.5 py-1.5 w-28">Status</th>
+                          <th className="px-2.5 py-1.5 w-24">Date</th>
+                          <th className="px-2.5 py-1.5 w-36">JE / Entry No</th>
+                          <th className="px-2.5 py-1.5">Description</th>
+                          <th className="px-2.5 py-1.5 w-28 text-right">Debit</th>
+                          <th className="px-2.5 py-1.5 w-28 text-right">Credit</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr className="bg-emerald-50/40 border-b border-slate-200">
+                          <td className="px-2.5 py-1.5 text-center text-emerald-700 font-bold">—</td>
+                          <td className="px-2.5 py-1.5">
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                              KEEP ORIGINAL
+                            </span>
+                          </td>
+                          <td className="px-2.5 py-1.5 font-mono text-slate-700">
+                            {formatAppDate(grp.keepEntry.entryDate)}
+                          </td>
+                          <td className="px-2.5 py-1.5 font-mono font-semibold text-slate-900">
+                            {grp.keepEntry.entryNumber}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-slate-700">{grp.keepEntry.description}</td>
+                          <td className="px-2.5 py-1.5 text-right font-mono text-emerald-700">
+                            {grp.keepEntry.debitAmount > 0
+                              ? grp.keepEntry.debitAmount.toLocaleString('en-PK', { minimumFractionDigits: 2 })
+                              : '—'}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono text-rose-700">
+                            {grp.keepEntry.creditAmount > 0
+                              ? grp.keepEntry.creditAmount.toLocaleString('en-PK', { minimumFractionDigits: 2 })
+                              : '—'}
+                          </td>
+                        </tr>
+
+                        {grp.duplicateEntries.map((dup) => {
+                          const canCheck =
+                            dupScanResult.source === 'local_sqlite' &&
+                            !dup.sameJournalEntryAsKeep &&
+                            dup.journalEntryId > 0 &&
+                            grp.matchType !== 'DUPLICATE_DOCUMENT_HEADER';
+                          const checked = dupSelectedJeIds.includes(dup.journalEntryId);
+                          return (
+                            <tr
+                              key={`${grp.groupKey}_${dup.journalEntryId}_${dup.journalLineId}`}
+                              className="bg-rose-50/40 border-b border-slate-200 last:border-b-0"
+                            >
+                              <td className="px-2.5 py-1.5 text-center">
+                                {canCheck ? (
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => handleToggleDupJeId(dup.journalEntryId)}
+                                    className="rounded border-slate-400 cursor-pointer"
+                                  />
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-1.5">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    dup.safeToRemoveJe
+                                      ? 'bg-rose-100 text-rose-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}
+                                >
+                                  {dup.safeToRemoveJe
+                                    ? 'DUPLICATE (SAFE)'
+                                    : dup.sameJournalEntryAsKeep
+                                    ? 'SAME JE LINE'
+                                    : 'VERIFY LINKED'}
+                                </span>
+                              </td>
+                              <td className="px-2.5 py-1.5 font-mono text-slate-700">
+                                {formatAppDate(dup.entryDate)}
+                              </td>
+                              <td className="px-2.5 py-1.5 font-mono font-semibold text-rose-900">
+                                {dup.entryNumber}
+                              </td>
+                              <td className="px-2.5 py-1.5 text-slate-700">{dup.description}</td>
+                              <td className="px-2.5 py-1.5 text-right font-mono font-semibold text-emerald-700">
+                                {dup.debitAmount > 0
+                                  ? dup.debitAmount.toLocaleString('en-PK', { minimumFractionDigits: 2 })
+                                  : '—'}
+                              </td>
+                              <td className="px-2.5 py-1.5 text-right font-mono font-semibold text-rose-700">
+                                {dup.creditAmount > 0
+                                  ? dup.creditAmount.toLocaleString('en-PK', { minimumFractionDigits: 2 })
+                                  : '—'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="px-4 py-2.5 bg-slate-100 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                {dupScanResult && dupScanResult.groups.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleExportDuplicatesCSV}
+                    className="px-2.5 py-1.5 rounded bg-white hover:bg-slate-50 border border-slate-300 font-semibold text-slate-800 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Duplicate Report (CSV)
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {canManageDuplicates &&
+                  dupScanResult?.source === 'local_sqlite' &&
+                  dupSelectedJeIds.length > 0 &&
+                  (dupConfirmResolve ? (
+                    <div className="flex items-center gap-2 bg-rose-50 border border-rose-300 rounded px-2.5 py-1">
+                      <span className="font-bold text-rose-900">
+                        Remove {dupSelectedJeIds.length} duplicate entry/entries? (Auto backup runs first)
+                      </span>
+                      <button
+                        type="button"
+                        disabled={dupResolving}
+                        onClick={handleResolveSelectedDuplicates}
+                        className="px-2.5 py-1 rounded bg-rose-700 hover:bg-rose-800 text-white font-bold cursor-pointer"
+                      >
+                        {dupResolving ? 'Removing...' : 'Confirm Remove'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={dupResolving}
+                        onClick={() => setDupConfirmResolve(false)}
+                        className="px-2 py-1 rounded bg-white border border-slate-300 text-slate-700 font-semibold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setDupConfirmResolve(true)}
+                      className="px-3 py-1.5 rounded bg-rose-700 hover:bg-rose-800 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Remove Selected Duplicates ({dupSelectedJeIds.length})
+                    </button>
+                  ))}
+
+                <button
+                  type="button"
+                  onClick={() => setDupModalOpen(false)}
+                  className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-900 text-white font-semibold cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

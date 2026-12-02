@@ -221,6 +221,10 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
               : syncProgress.active
               ? syncProgress.operation === 'restore'
                 ? 'Restoring Cloud...'
+                : syncProgress.operation === 'two_way_sync'
+                ? 'Two-Way Syncing...'
+                : syncProgress.operation === 'compare'
+                ? 'Comparing Cloud...'
                 : 'Uploading Cloud...'
               : 'Manual Cloud Sync'}
           </span>
