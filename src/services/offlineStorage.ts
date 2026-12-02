@@ -324,9 +324,11 @@ class OfflineStorage {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(storeName, 'readwrite');
       const store = tx.objectStore(storeName);
-      const req = store.put(item);
-      req.onsuccess = () => resolve(item);
-      req.onerror = () => reject(req.error);
+      store.put(item);
+      // Resolve only after IndexedDB confirms the transaction was committed.
+      tx.oncomplete = () => resolve(item);
+      tx.onerror = () => reject(tx.error || new Error(`Failed to save ${storeName} record`));
+      tx.onabort = () => reject(tx.error || new Error(`Save transaction aborted for ${storeName}`));
     });
   }
 
@@ -349,9 +351,10 @@ class OfflineStorage {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(storeName, 'readwrite');
       const store = tx.objectStore(storeName);
-      const req = store.delete(key);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      store.delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error(`Failed to delete ${storeName} record`));
+      tx.onabort = () => reject(tx.error || new Error(`Delete transaction aborted for ${storeName}`));
     });
   }
 
@@ -360,9 +363,10 @@ class OfflineStorage {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(storeName, 'readwrite');
       const store = tx.objectStore(storeName);
-      const req = store.clear();
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      store.clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error(`Failed to clear ${storeName}`));
+      tx.onabort = () => reject(tx.error || new Error(`Clear transaction aborted for ${storeName}`));
     });
   }
 
