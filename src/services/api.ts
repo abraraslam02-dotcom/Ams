@@ -3661,6 +3661,7 @@ export const api = {
     if (params?.inStockOnly) query.append('inStockOnly', 'true');
 
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/purchases/batches?${query.toString()}`);
       if (res.ok) {
         const data = await res.json();
@@ -5586,6 +5587,7 @@ export const api = {
 
   async getInventoryOverview(): Promise<{ success: boolean; overview: InventoryOverview }> {
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch('/api/inventory/overview');
       const data = await res.json();
       if (res.ok && data.success) {
@@ -6309,6 +6311,7 @@ export const api = {
 
   async getInventorySettings(): Promise<{ success: boolean; near_expiry_days: number }> {
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch('/api/inventory/settings');
       const data = await res.json();
       if (res.ok && data.success) return data;
@@ -6333,6 +6336,7 @@ export const api = {
 
   async getInventoryCompaniesItemsMeta(): Promise<import('../types/inventory').CompanyItemMetaResponse> {
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch('/api/inventory/companies-items-meta');
       const data = await res.json();
       if (res.ok && data.success) {
@@ -6854,6 +6858,7 @@ export const api = {
     if (params?.q) query.append('q', params.q);
 
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/accounting/ledgers/general?${query.toString()}`);
       const data = await res.json();
       if (res.ok && data.success) {
@@ -6885,6 +6890,7 @@ export const api = {
     if (params?.q) query.append('q', params.q);
 
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/accounting/ledgers/cash-book?${query.toString()}`);
       const data = await res.json();
       if (res.ok && data.success) return data;
@@ -6920,6 +6926,7 @@ export const api = {
     if (params?.q) query.append('q', params.q);
 
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/accounting/ledgers/bank-book?${query.toString()}`);
       const data = await res.json();
       if (res.ok && data.success) return data;
@@ -7889,6 +7896,7 @@ export const api = {
 
   async getCashBookAccounts() {
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch('/api/cash-book/accounts');
       const data = await res.json();
       if (res.ok && data.success) {
@@ -7934,6 +7942,7 @@ export const api = {
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/cash-book/summary?${query.toString()}`);
       const data = await res.json();
       if (res.ok && data.success) {
@@ -8037,6 +8046,7 @@ export const api = {
     if (params?.pageSize) query.append('pageSize', String(params.pageSize));
 
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/cash-book/vouchers?${query.toString()}`);
       const data = await res.json();
       if (res.ok && data.success) {
@@ -8139,6 +8149,7 @@ export const api = {
 
   async getCashBookVoucher(id: number | string) {
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/cash-book/vouchers/${id}`);
       const data = await res.json();
       if (res.ok && data.success) return data;
@@ -8254,6 +8265,7 @@ export const api = {
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/cash-book/reports/breakdown?${query.toString()}`);
       const data = await res.json();
       if (res.ok && data.success) {
@@ -8282,6 +8294,7 @@ export const api = {
     if (params?.voucherNumber) query.append('voucherNumber', params.voucherNumber);
     if (params?.limit) query.append('limit', String(params.limit));
     try {
+      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/cash-book/audit-history?${query.toString()}`);
       const data = await res.json();
       if (res.ok && data.success) return data;
