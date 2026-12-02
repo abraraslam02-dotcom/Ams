@@ -36,6 +36,7 @@ import {
   MessageSquare,
   PackageSearch,
   Calculator,
+  Pencil,
 } from 'lucide-react';
 import { Item, ItemVariant } from '../../types/item';
 import { Account, FilerStatus } from '../../types/account';
@@ -52,6 +53,7 @@ import {
   JournalEntryLineView,
 } from '../../types/purchase';
 import { api } from '../../services/api';
+import { offlineStorage } from '../../services/offlineStorage';
 import { formatPKR, formatAppDate, formatDateRange, getPakistanDateISO } from '../../utils/formatters';
 import {
   findExactBarcodeOrCodeMatch,
@@ -4249,6 +4251,14 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   const [purchaseSmsText, setPurchaseSmsText] = useState<string>('');
   const [purchaseSmsSupplierLabel, setPurchaseSmsSupplierLabel] = useState<string>('');
 
+  const [showPurchaseWaModal, setShowPurchaseWaModal] = useState<boolean>(false);
+  const [purchaseWaPhone, setPurchaseWaPhone] = useState<string>('');
+  const [purchaseWaPhoneError, setPurchaseWaPhoneError] = useState<string | null>(null);
+  const [purchaseWaRegisteredPhone, setPurchaseWaRegisteredPhone] = useState<string>('');
+  const [purchaseWaSupplierLabel, setPurchaseWaSupplierLabel] = useState<string>('');
+  const [purchaseWaMessage, setPurchaseWaMessage] = useState<string>('');
+  const [purchaseWaOverrideMode, setPurchaseWaOverrideMode] = useState<boolean>(false);
+
   const buildSyncedActivePurchaseOrderLines = () => {
     const syncedLines = lines.map((l, idx) => {
       const qtyInput =
@@ -4356,7 +4366,50 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     setShowPurchaseSmsModal(true);
   };
 
-  const handleSendPurchaseOrderWhatsApp = async () => {
+  const resolveSupplierRegisteredPhone = useCallback(async (): Promise<string> => {
+    const direct = String(
+      selectedSupplier?.phone || (selectedSupplier as any)?.mobile || ''
+    ).trim();
+    if (normalizeWhatsAppNumber(direct)) {
+      return direct;
+    }
+
+    const parsedSupId = supplierId ? parseInt(supplierId, 10) : Number(selectedSupplier?.id || 0);
+    if (Number.isFinite(parsedSupId) && parsedSupId > 0) {
+      try {
+        const localAccounts = await offlineStorage.getAll<any>('accounts');
+        const matched = localAccounts.find((a) => Number(a?.id) === parsedSupId);
+        const found = String(
+          matched?.phone || matched?.mobile || matched?.whatsapp_number || ''
+        ).trim();
+        if (found) return found;
+      } catch {
+        // ignore offlineStorage read error
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        try {
+          const accRes = await api.getAccounts({ status: 'Active' });
+          const allAccs = Array.isArray((accRes as any)?.accounts)
+            ? (accRes as any).accounts
+            : Array.isArray((accRes as any)?.data)
+            ? (accRes as any).data
+            : [];
+          const matched = allAccs.find((a: any) => Number(a?.id) === parsedSupId);
+          const found = String(
+            matched?.phone || matched?.mobile || matched?.whatsapp_number || ''
+          ).trim();
+          if (found) return found;
+        } catch {
+          // ignore network error
+        }
+      }
+    }
+
+    return direct;
+  }, [selectedSupplier, supplierId]);
+
+  const handleSendPurchaseOrderWhatsApp = async (forceManualPrompt = false) => {
     setFormError(null);
     const activePurchaseLines = buildSyncedActivePurchaseOrderLines();
     if (activePurchaseLines.length === 0) {
@@ -4367,25 +4420,46 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       return;
     }
 
-    if (!selectedSupplier) {
-      setFormError('Please select a supplier before clicking Send Order via WhatsApp.');
-      supplierSearchInputRef.current?.focus();
+    const resolvedStore = await resolvePurchaseOrderStoreName();
+    // Keep the exact existing order message content and format unchanged
+    const preparedOrderMessage = generatePurchaseOrderSmsText(activePurchaseLines, resolvedStore);
+
+    const registeredPhone = await resolveSupplierRegisteredPhone();
+    const normalizedSupplierPhone = normalizeWhatsAppNumber(registeredPhone);
+
+    // 1. Registered mobile number exists -> proceed automatically unless user clicked "different number"
+    if (normalizedSupplierPhone && !forceManualPrompt) {
+      openWhatsAppDesktopDirect(normalizedSupplierPhone, preparedOrderMessage);
       return;
     }
 
-    const normalizedSupplierPhone = normalizeWhatsAppNumber(selectedSupplier.phone);
-    if (!normalizedSupplierPhone) {
-      setFormError(
-        `No valid mobile number is saved for supplier "${selectedSupplier.account_name}". Please save a valid mobile number in the supplier account first.`
+    // 2. No supplier / no valid registered number / user chose to enter a different number -> show manual popup
+    setPurchaseWaRegisteredPhone(registeredPhone);
+    setPurchaseWaSupplierLabel(selectedSupplier?.account_name || '');
+    setPurchaseWaMessage(preparedOrderMessage);
+    setPurchaseWaOverrideMode(Boolean(forceManualPrompt && normalizedSupplierPhone));
+    setPurchaseWaPhone(forceManualPrompt ? '' : registeredPhone || '');
+    setPurchaseWaPhoneError(
+      !forceManualPrompt && registeredPhone && !normalizedSupplierPhone
+        ? `Registered number "${registeredPhone}" is invalid. Please enter a valid mobile number (e.g. 03001234567).`
+        : null
+    );
+    setShowPurchaseWaModal(true);
+  };
+
+  const handleConfirmPurchaseOrderWhatsApp = (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalized = normalizeWhatsAppNumber(purchaseWaPhone);
+    if (!normalized) {
+      setPurchaseWaPhoneError(
+        'Please enter a valid mobile number (e.g. 03001234567 or 923001234567).'
       );
       return;
     }
-
-    const resolvedStore = await resolvePurchaseOrderStoreName();
-
-    // Keep the exact existing order message content and format unchanged
-    const preparedOrderMessage = generatePurchaseOrderSmsText(activePurchaseLines, resolvedStore);
-    openWhatsAppDesktopDirect(normalizedSupplierPhone, preparedOrderMessage);
+    setPurchaseWaPhoneError(null);
+    setShowPurchaseWaModal(false);
+    // Manual number is used for this send only — never overwrites supplier registered phone
+    openWhatsAppDesktopDirect(normalized, purchaseWaMessage);
   };
 
   const [customExportOpen, setCustomExportOpen] = useState<boolean>(false);
@@ -5495,15 +5569,31 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                 <MessageSquare className="w-3 h-3" />
                 <span>Send Order via SMS</span>
               </button>
-              <button
-                type="button"
-                onClick={handleSendPurchaseOrderWhatsApp}
-                className="px-2 py-0.5 rounded bg-green-600 hover:bg-green-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-                title="Send Order via WhatsApp for Current Purchase Invoice"
-              >
-                <MessageCircle className="w-3 h-3" />
-                <span>Send Order via WhatsApp</span>
-              </button>
+              <div className="inline-flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleSendPurchaseOrderWhatsApp(false)}
+                  className="px-2 py-0.5 rounded bg-green-600 hover:bg-green-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  title={
+                    normalizeWhatsAppNumber(selectedSupplier?.phone || (selectedSupplier as any)?.mobile)
+                      ? `Send Order via WhatsApp (${selectedSupplier?.phone || (selectedSupplier as any)?.mobile})`
+                      : 'Send Order via WhatsApp'
+                  }
+                >
+                  <MessageCircle className="w-3 h-3" />
+                  <span>Send Order via WhatsApp</span>
+                </button>
+                {normalizeWhatsAppNumber(selectedSupplier?.phone || (selectedSupplier as any)?.mobile) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSendPurchaseOrderWhatsApp(true)}
+                    className="px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold flex items-center cursor-pointer shrink-0"
+                    title={`Send Order to a different WhatsApp number (Registered: ${selectedSupplier?.phone || (selectedSupplier as any)?.mobile})`}
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
             </>
           )}
 
@@ -7422,15 +7512,31 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                           <span>SMS Order</span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={handleSendPurchaseOrderWhatsApp}
-                          className="col-span-2 py-2 px-2.5 rounded-lg bg-green-600 hover:bg-green-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                          title="Send Order via WhatsApp for Current Purchase Invoice"
-                        >
-                          <MessageCircle className="w-3.5 h-3.5" />
-                          <span>Send Order via WhatsApp</span>
-                        </button>
+                        <div className="col-span-2 flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleSendPurchaseOrderWhatsApp(false)}
+                            className="flex-1 py-2 px-2.5 rounded-lg bg-green-600 hover:bg-green-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                            title={
+                              normalizeWhatsAppNumber(selectedSupplier?.phone || (selectedSupplier as any)?.mobile)
+                                ? `Send Order via WhatsApp (${selectedSupplier?.phone || (selectedSupplier as any)?.mobile})`
+                                : 'Send Order via WhatsApp'
+                            }
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            <span>Send Order via WhatsApp</span>
+                          </button>
+                          {normalizeWhatsAppNumber(selectedSupplier?.phone || (selectedSupplier as any)?.mobile) && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSendPurchaseOrderWhatsApp(true)}
+                              className="py-2 px-2.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-bold flex items-center justify-center cursor-pointer transition-colors shrink-0"
+                              title={`Send Order to a different WhatsApp number (Registered: ${selectedSupplier?.phone || (selectedSupplier as any)?.mobile})`}
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-4 gap-1.5">
@@ -10689,6 +10795,106 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
           initialMessage={purchaseSmsText}
           onClose={() => setShowPurchaseSmsModal(false)}
         />
+      )}
+
+      {/* ================= SEND PURCHASE ORDER WHATSAPP (MANUAL NUMBER POPUP) ================= */}
+      {showPurchaseWaModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 print:hidden"
+          onClick={() => setShowPurchaseWaModal(false)}
+        >
+          <form
+            onSubmit={handleConfirmPurchaseOrderWhatsApp}
+            className="bg-white rounded-lg border-2 border-slate-400 shadow-2xl w-full max-w-md overflow-hidden text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-slate-900 text-white px-3 py-2 flex items-center justify-between">
+              <div className="flex items-center gap-1.5 font-bold">
+                <Phone className="w-3.5 h-3.5 text-green-400" />
+                <span>
+                  {purchaseWaOverrideMode
+                    ? `Send Order to Different Number${purchaseWaSupplierLabel ? ` — ${purchaseWaSupplierLabel}` : ''}`
+                    : purchaseWaSupplierLabel
+                    ? `WhatsApp Number — ${purchaseWaSupplierLabel}`
+                    : 'Enter Supplier WhatsApp Number'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPurchaseWaModal(false)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3">
+              {!purchaseWaOverrideMode && !purchaseWaPhoneError && (
+                <p className="text-[11px] text-slate-600">
+                  {purchaseWaSupplierLabel
+                    ? `No mobile number is registered for supplier "${purchaseWaSupplierLabel}". Enter a mobile number below to send the order via WhatsApp.`
+                    : 'No supplier mobile number selected. Enter a WhatsApp mobile number below to send this purchase order.'}
+                </p>
+              )}
+
+              {purchaseWaOverrideMode && purchaseWaRegisteredPhone && (
+                <div className="p-2 rounded bg-slate-50 border border-slate-200 text-slate-700 text-[11px]">
+                  Registered number:{' '}
+                  <strong className="font-mono text-slate-900">{purchaseWaRegisteredPhone}</strong>{' '}
+                  (will remain unchanged)
+                </div>
+              )}
+
+              {purchaseWaPhoneError && (
+                <div className="p-2.5 rounded bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-medium">
+                  {purchaseWaPhoneError}
+                </div>
+              )}
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  Mobile Number:
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  required
+                  value={purchaseWaPhone}
+                  onChange={(e) => {
+                    setPurchaseWaPhone(e.target.value);
+                    if (purchaseWaPhoneError) setPurchaseWaPhoneError(null);
+                  }}
+                  placeholder="03001234567 or 923001234567"
+                  className="w-full px-3 py-1.5 rounded border border-slate-300 font-mono font-bold text-slate-900 focus:outline-none focus:border-green-600"
+                />
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Formatted number:{' '}
+                  <strong className="font-mono text-slate-700">
+                    {normalizeWhatsAppNumber(purchaseWaPhone) || '923xxxxxxxxx'}
+                  </strong>
+                  {' • '}Used for this send only (supplier record will not be changed).
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setShowPurchaseWaModal(false)}
+                  className="px-3 py-1.5 rounded border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-3.5 py-1.5 rounded bg-green-600 hover:bg-green-500 text-white font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>Send</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

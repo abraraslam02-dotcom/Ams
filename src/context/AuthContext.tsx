@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { User, ModulePermission } from '../types/auth';
 import { api } from '../services/api';
+import { offlineSyncManager } from '../services/offlineSyncManager';
 
 interface AuthContextType {
   user: User | null;
@@ -34,6 +35,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(res.user);
         setPermissions(res.permissions || {});
         setIsAuthenticated(true);
+        window.dispatchEvent(new CustomEvent('ams-auth-authenticated', { detail: { user: res.user } }));
       } else {
         setUser(null);
         setPermissions({});
@@ -56,6 +58,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(null);
       setPermissions({});
       setIsAuthenticated(false);
+      window.dispatchEvent(new CustomEvent('ams-auth-logged-out'));
     };
 
     window.addEventListener('ams-session-expired', handleSessionExpired);
@@ -70,6 +73,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(res.user);
       setPermissions(res.permissions || {});
       setIsAuthenticated(true);
+      window.dispatchEvent(new CustomEvent('ams-auth-authenticated', { detail: { user: res.user } }));
     }
   };
 
@@ -82,6 +86,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(null);
       setPermissions({});
       setIsAuthenticated(false);
+      window.dispatchEvent(new CustomEvent('ams-auth-logged-out'));
     }
   };
 

@@ -14,8 +14,10 @@ import {
 import { offlineSyncManager, SyncState } from '../../services/offlineSyncManager';
 import { offlineStorage, OfflineSyncItem, normalizeRecordSyncStatus } from '../../services/offlineStorage';
 import { formatPKTTime } from '../../utils/formatters';
+import { useAuth } from '../../context/AuthContext';
 
 export const SyncStatusBadge: React.FC = () => {
+  const { isSuperAdmin } = useAuth();
   const [syncState, setSyncState] = useState<SyncState>(offlineSyncManager.getState());
   const [modalOpen, setModalOpen] = useState<boolean>(false);
   const [pendingItems, setPendingItems] = useState<OfflineSyncItem[]>([]);
@@ -35,7 +37,7 @@ export const SyncStatusBadge: React.FC = () => {
 
   const fetchTerminals = async () => {
     try {
-      const res = await fetch('/api/sync/terminals');
+      const res = await fetch('/api/sync/terminals', { credentials: 'include' });
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.terminals)) {
@@ -59,6 +61,7 @@ export const SyncStatusBadge: React.FC = () => {
   };
 
   const handleManualSync = async () => {
+    if (!isSuperAdmin) return;
     setIsManualSyncing(true);
     await offlineSyncManager.syncNow({ manualTrigger: true });
     try {
@@ -288,9 +291,9 @@ export const SyncStatusBadge: React.FC = () => {
                   </div>
                   <div className="text-[11px] opacity-90 mt-0.5">
                     {!syncState.isOnline
-                      ? 'Sales, Purchases, Held Invoices, Inventory, and Ledgers continue working offline. Pending transactions automatically synchronize on reconnection.'
+                      ? 'Sales, Purchases, Held Invoices, Inventory, and Ledgers continue working offline. Pending transactions synchronize only when Super Admin manually clicks SYNC.'
                       : syncState.pendingCount > 0
-                      ? 'Automatic background sync is uploading pending local invoices to the central database.'
+                      ? 'Pending local changes await Super Admin Manual Sync.'
                       : `Last synchronized: ${
                           syncState.lastSyncedAt
                             ? formatPKTTime(syncState.lastSyncedAt)
@@ -387,11 +390,22 @@ export const SyncStatusBadge: React.FC = () => {
               </span>
               <button
                 onClick={handleManualSync}
-                disabled={!syncState.isOnline || isManualSyncing}
+                disabled={!isSuperAdmin || !syncState.isOnline || isManualSyncing}
+                title={
+                  isSuperAdmin
+                    ? 'Trigger Manual Sync'
+                    : 'Only Super Admin can manually synchronize data'
+                }
                 className="px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 text-white transition-colors flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed shadow-2xs"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isManualSyncing ? 'animate-spin' : ''}`} />
-                <span>{isManualSyncing ? 'Syncing...' : 'Retry / Sync Now'}</span>
+                <span>
+                  {isManualSyncing
+                    ? 'Syncing...'
+                    : isSuperAdmin
+                    ? 'Retry / Sync Now'
+                    : 'Sync (Super Admin Only)'}
+                </span>
               </button>
             </div>
           </div>

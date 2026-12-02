@@ -328,13 +328,21 @@ export function executePrintElement(element: HTMLElement | null, config: PrintJo
       : '194mm';
 
   // Extract all CSS rules from active document stylesheets to ensure synchronous, complete CSS rendering
+  const isHostScopedVisibilityRule = (cssText: string) =>
+    cssText.includes('ams-crosstab-printable-root') ||
+    cssText.includes('ams-cashbook-print-preview-area') ||
+    (/visibility\s*:\s*hidden/i.test(cssText) && /body\s*\*/i.test(cssText));
+
   let inlinedStyles = '';
   try {
     const sheets = Array.from(document.styleSheets);
     for (const sheet of sheets) {
       try {
+        const ownerId = (sheet.ownerNode as HTMLElement | null)?.id || '';
+        if (ownerId === 'ams-crosstab-dynamic-print-style') continue;
         const rules = Array.from(sheet.cssRules || []);
         for (const rule of rules) {
+          if (isHostScopedVisibilityRule(rule.cssText)) continue;
           inlinedStyles += rule.cssText + '\n';
         }
       } catch {
@@ -349,6 +357,12 @@ export function executePrintElement(element: HTMLElement | null, config: PrintJo
   const styleNodes = Array.from(
     document.querySelectorAll('style, link[rel="stylesheet"]')
   )
+    .filter((node) => {
+      const el = node as HTMLElement;
+      if (el.id === 'ams-crosstab-dynamic-print-style') return false;
+      if (el.tagName === 'STYLE' && isHostScopedVisibilityRule(el.textContent || '')) return false;
+      return true;
+    })
     .map((node) => node.outerHTML)
     .join('\n');
 
@@ -502,6 +516,7 @@ export function executePrintElement(element: HTMLElement | null, config: PrintJo
       .thermal-receipt,
       .thermal-80mm,
       .thermal-58mm {
+        page: auto !important;
         width: ${isThermal ? thermalPaperWidthCss : '100%'} !important;
         max-width: ${isThermal ? thermalPaperWidthCss : '100%'} !important;
         height: auto !important;
@@ -509,6 +524,13 @@ export function executePrintElement(element: HTMLElement | null, config: PrintJo
         margin: 0 !important;
         padding: 0 !important;
         align-self: flex-start !important;
+      }
+      html,
+      body,
+      .ams-print-root,
+      .ams-print-root .ams-print-copy-wrapper,
+      .ams-print-root *:not(.print\\:hidden):not(.no-print):not(button) {
+        visibility: visible !important;
       }
       .thermal-receipt table {
         width: 100% !important;
@@ -581,12 +603,13 @@ export function executePrintElement(element: HTMLElement | null, config: PrintJo
   const iframe = document.createElement('iframe');
   iframe.id = 'ams-isolated-print-frame';
   iframe.style.position = 'fixed';
-  iframe.style.right = '0';
-  iframe.style.bottom = '0';
-  iframe.style.width = '0';
-  iframe.style.height = '0';
+  iframe.style.left = '-10000px';
+  iframe.style.top = '0';
+  iframe.style.width = isThermal ? thermalPaperWidthCss : '210mm';
+  iframe.style.height = '297mm';
   iframe.style.border = '0';
-  iframe.style.visibility = 'hidden';
+  iframe.style.opacity = '0';
+  iframe.style.pointerEvents = 'none';
   document.body.appendChild(iframe);
 
   const doc = iframe.contentWindow?.document;
@@ -599,7 +622,10 @@ export function executePrintElement(element: HTMLElement | null, config: PrintJo
   doc.write(printDocumentHtml);
   doc.close();
 
+  let didPrint = false;
   const triggerPrint = () => {
+    if (didPrint) return;
+    didPrint = true;
     const previousTitle = document.title;
     if (config.title) {
       document.title = config.title;
@@ -639,7 +665,7 @@ export function executePrintElement(element: HTMLElement | null, config: PrintJo
       }
     });
     // Safety fallback timeout in case an image hangs
-    setTimeout(triggerPrint, 400);
+    setTimeout(triggerPrint, 450);
   } else {
     // Styles are inlined, can trigger immediately after event loop cycle
     setTimeout(triggerPrint, 180);

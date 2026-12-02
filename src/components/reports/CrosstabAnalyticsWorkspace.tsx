@@ -1596,8 +1596,14 @@ export const CrosstabAnalyticsWorkspace: React.FC<CrosstabAnalyticsWorkspaceProp
       }
     `;
 
+    const removeDynamicStyle = () => {
+      document.getElementById(styleId)?.remove();
+    };
+    window.addEventListener('afterprint', removeDynamicStyle, { once: true });
+
     setTimeout(() => {
       window.print();
+      setTimeout(removeDynamicStyle, 3000);
     }, 180);
   };
 

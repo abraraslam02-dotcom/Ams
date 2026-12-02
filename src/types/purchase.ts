@@ -266,5 +266,7 @@ export type PurchaseReportType =
   | 'supplier-outstanding'
   | 'advance-tax-summary'
   | 'expiry-wise'
-  | 'top-performance';
+  | 'top-performance'
+  | 'company-product-order';
+
 

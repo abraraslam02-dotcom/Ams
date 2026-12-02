@@ -203,6 +203,54 @@ export function addDaysToIsoDate(baseIsoDate: string, deltaDays: number): string
   ).padStart(2, '0')}`;
 }
 
+/**
+ * Extracts canonical 'YYYY-MM-DD' calendar date in PKT without shifting date-only strings.
+ */
+export function extractCalendarDateISO(
+  dateInput: string | Date | number | null | undefined
+): string | null {
+  if (dateInput === null || dateInput === undefined) return null;
+  if (typeof dateInput === 'string') {
+    const raw = dateInput.trim();
+    if (!raw || raw === '—' || raw === '-' || raw.toUpperCase() === 'OPENING') {
+      return null;
+    }
+    const dateOnly = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (dateOnly) {
+      return `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}`;
+    }
+  }
+  const parsed = parseUtcTimestamp(dateInput);
+  if (!parsed) return null;
+  return getPakistanDateISO(parsed);
+}
+
+/**
+ * Computes whole elapsed calendar days between txDateInput and current/as-of date (PKT).
+ * Returns non-negative integer whole days only, or null if txDateInput is invalid.
+ */
+export function computeElapsedDays(
+  txDateInput: string | Date | number | null | undefined,
+  asOfDateIso?: string
+): number | null {
+  const txIso = extractCalendarDateISO(txDateInput);
+  if (!txIso) return null;
+  const targetIso = extractCalendarDateISO(asOfDateIso) || getPakistanDateISO();
+
+  const txMatch = txIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const targetMatch = targetIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!txMatch || !targetMatch) return null;
+
+  const txUtc = Date.UTC(Number(txMatch[1]), Number(txMatch[2]) - 1, Number(txMatch[3]));
+  const targetUtc = Date.UTC(
+    Number(targetMatch[1]),
+    Number(targetMatch[2]) - 1,
+    Number(targetMatch[3])
+  );
+  const diffDays = Math.round((targetUtc - txUtc) / 86400000);
+  return Math.max(0, diffDays);
+}
+
 function buildDdMmmYy(day: number, monthIndex: number, year: number): string {
   if (
     !Number.isFinite(day) ||

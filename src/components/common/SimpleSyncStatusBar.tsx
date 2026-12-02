@@ -3,6 +3,7 @@ import { RefreshCw, Wifi, WifiOff, Clock, CheckCircle2, AlertTriangle, HardDrive
 import { offlineSyncManager, SyncState } from '../../services/offlineSyncManager';
 import { normalizeRecordSyncStatus } from '../../services/offlineStorage';
 import { formatAppDateTime } from '../../utils/formatters';
+import { useAuth } from '../../context/AuthContext';
 
 interface SimpleSyncStatusBarProps {
   compact?: boolean;
@@ -17,6 +18,7 @@ export const SimpleSyncStatusBar: React.FC<SimpleSyncStatusBarProps> = ({
   onSyncCompleted,
   onManualSyncCompleted,
 }) => {
+  const { isSuperAdmin } = useAuth();
   const [syncState, setSyncState] = useState<SyncState>(() => offlineSyncManager.getState());
 
   useEffect(() => {
@@ -34,7 +36,7 @@ export const SimpleSyncStatusBar: React.FC<SimpleSyncStatusBarProps> = ({
   const isOfflineMode = syncState.operatingMode === 'OFFLINE';
 
   const handleSyncNow = async () => {
-    if (isOfflineMode) return;
+    if (isOfflineMode || !isSuperAdmin) return;
     const ok = await offlineSyncManager.syncNow({ manualTrigger: true });
     if (ok) {
       onManualSyncCompleted?.();
@@ -91,15 +93,21 @@ export const SimpleSyncStatusBar: React.FC<SimpleSyncStatusBarProps> = ({
 
         <button
           type="button"
-          disabled={isOfflineMode || syncState.syncStatus === 'syncing' || !syncState.isOnline}
+          disabled={!isSuperAdmin || isOfflineMode || syncState.syncStatus === 'syncing' || !syncState.isOnline}
           onClick={handleSyncNow}
-          title={isOfflineMode ? 'OFFLINE MODE active — use Super Admin BACKUP & SYNC NOW' : 'Manual Sync'}
-          className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold flex items-center gap-1 cursor-pointer"
+          title={
+            !isSuperAdmin
+              ? 'Super Admin permission required to trigger Manual Sync'
+              : isOfflineMode
+              ? 'OFFLINE MODE active — use Super Admin BACKUP & SYNC NOW'
+              : 'Manual Sync (Super Admin)'
+          }
+          className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
         >
           <RefreshCw
             className={`w-3 h-3 ${syncState.syncStatus === 'syncing' ? 'animate-spin' : ''}`}
           />
-          <span>{isOfflineMode ? 'OFFLINE MODE' : 'SYNC NOW'}</span>
+          <span>{isOfflineMode ? 'OFFLINE MODE' : isSuperAdmin ? 'SYNC NOW' : 'MANUAL SYNC (ADMIN)'}</span>
         </button>
       </div>
     );
@@ -157,15 +165,21 @@ export const SimpleSyncStatusBar: React.FC<SimpleSyncStatusBarProps> = ({
 
       <button
         type="button"
-        disabled={isOfflineMode || syncState.syncStatus === 'syncing' || !syncState.isOnline}
+        disabled={!isSuperAdmin || isOfflineMode || syncState.syncStatus === 'syncing' || !syncState.isOnline}
         onClick={handleSyncNow}
-        title={isOfflineMode ? 'OFFLINE MODE active — use Super Admin BACKUP & SYNC NOW' : 'Manual Sync'}
-        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+        title={
+          !isSuperAdmin
+            ? 'Super Admin permission required to trigger Manual Sync'
+            : isOfflineMode
+            ? 'OFFLINE MODE active — use Super Admin BACKUP & SYNC NOW'
+            : 'Manual Sync (Super Admin)'
+        }
+        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-bold flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed transition-colors"
       >
         <RefreshCw
           className={`w-3.5 h-3.5 ${syncState.syncStatus === 'syncing' ? 'animate-spin' : ''}`}
         />
-        <span>{isOfflineMode ? 'OFFLINE MODE (LOCAL)' : 'SYNC NOW'}</span>
+        <span>{isOfflineMode ? 'OFFLINE MODE (LOCAL)' : isSuperAdmin ? 'SYNC NOW' : 'SYNC (SUPER ADMIN ONLY)'}</span>
       </button>
     </div>
   );

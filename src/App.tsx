@@ -1,10 +1,12 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Sidebar, NavTabId } from './components/layout/Sidebar';
 import { TopHeader } from './components/layout/TopHeader';
 import { DashboardView } from './components/views/DashboardView';
+import { QuickAccessView } from './components/views/QuickAccessView';
 import { ItemsMasterView } from './components/items/ItemsMasterView';
 import { VariantManagementView } from './components/items/VariantManagementView';
 import { AccountsMasterView } from './components/accounts/AccountsMasterView';
+import { LocalUdharRegisterView } from './components/accounts/LocalUdharRegisterView';
 import { PurchasesWorkspaceView } from './components/purchases/PurchasesWorkspaceView';
 import { AdvanceTaxSettingsPanel } from './components/purchases/AdvanceTaxSettingsPanel';
 import { SalesInvoiceDatasheet } from './components/sales/SalesInvoiceDatasheet';
@@ -29,7 +31,7 @@ import {
 import { StaffAndDeliveryWorkspaceView } from './components/staff/StaffAndDeliveryWorkspaceView';
 import { CashBookModuleView } from './components/accounting/CashBookModuleView';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { FirebaseProvider } from './context/FirebaseContext';
+import { FirebaseProvider, useFirebase } from './context/FirebaseContext';
 import { LoginScreen } from './components/auth/LoginScreen';
 import { UserManagementView } from './components/admin/UserManagementView';
 import { MoreOptionsView } from './components/views/MoreOptionsView';
@@ -52,6 +54,7 @@ import {
 } from './components/payroll/PayrollHRWorkspace';
 import { api } from './services/api';
 import { offlineSyncManager } from './services/offlineSyncManager';
+import { getInitialLandingTab, hydrateQuickAccessConfig } from './services/quickAccessStorage';
 import { initGlobalDateInputFormatting } from './utils/globalDateDisplay';
 import { DatabaseDiagnostics, TableDetail } from './types/database';
 import { HealthResponse, CompanySettings, OperatingModeStatus } from './types/system';
@@ -81,9 +84,17 @@ function AppContent() {
     refreshAuth,
     logout,
   } = useAuth();
+  const {
+    firebaseUser,
+    isAuthReady: firebaseAuthReady,
+    isSigningIn: firebaseSigningIn,
+    signInWithGoogle: signInFirebaseWithGoogle,
+    localSyncStatus,
+  } = useFirebase();
+  const [cloudBannerDismissed, setCloudBannerDismissed] = useState<boolean>(false);
 
-  const [activeTab, setActiveTab] = useState<NavTabId>('dashboard');
-  const [previousTab, setPreviousTab] = useState<NavTabId>('dashboard');
+  const [activeTab, setActiveTab] = useState<NavTabId>(() => getInitialLandingTab());
+  const [previousTab, setPreviousTab] = useState<NavTabId>(() => getInitialLandingTab());
   const [hasVisitedSales, setHasVisitedSales] = useState<boolean>(false);
   const [hasVisitedPurchases, setHasVisitedPurchases] = useState<boolean>(false);
   const [resumeInvoiceId, setResumeInvoiceId] = useState<number | null>(null);
@@ -91,11 +102,19 @@ function AppContent() {
   const [variantManagerItemId, setVariantManagerItemId] = useState<number | null>(null);
   const [hasUnsavedInvoiceItems, setHasUnsavedInvoiceItems] = useState<boolean>(false);
   const [quickShortcut, setQuickShortcut] = useState<QuickShortcutAction | null>(null);
+  const [cashbookReturnTab, setCashbookReturnTab] = useState<NavTabId | null>(null);
+  const [ledgerPreselect, setLedgerPreselect] = useState<{
+    tab: 'customer' | 'supplier';
+    accountId: number;
+    seq: number;
+  } | null>(null);
+  const cashbookLedgerNavRef = useRef<{ key: string; ts: number }>({ key: '', ts: 0 });
 
   const isSalesInvoiceTab =
     activeTab === 'sales-new' || activeTab === 'sales-pos' || activeTab === 'sales';
   const isPurchaseInvoiceTab = activeTab === 'purchases' || activeTab === 'purchases-bill';
   const isFullScreenInvoice = isSalesInvoiceTab || isPurchaseInvoiceTab;
+  const isCashBookTab = activeTab === 'cash-book-unified' || activeTab === 'cash-book-Daily';
 
   const handleSelectTab = useCallback(
     (nextTab: NavTabId) => {
@@ -104,10 +123,52 @@ function AppContent() {
       ) {
         setPreviousTab(activeTab);
       }
+      if (nextTab !== 'cash-book-unified' && nextTab !== 'cash-book-Daily') {
+        setCashbookReturnTab(null);
+        setLedgerPreselect(null);
+      }
       setActiveTab(nextTab);
     },
     [activeTab]
   );
+
+  const handleNavigateFromCashbookToLedger = useCallback(
+    (partyType: 'customer' | 'supplier', partyId: number) => {
+      if (!partyId) return;
+      const targetTab: NavTabId = partyType === 'customer' ? 'party-ledger' : 'ledger-supplier';
+      const navKey = `${partyType}:${partyId}`;
+      const now = Date.now();
+      if (
+        activeTab === targetTab &&
+        ledgerPreselect?.tab === partyType &&
+        ledgerPreselect?.accountId === partyId
+      ) {
+        return;
+      }
+      if (
+        cashbookLedgerNavRef.current.key === navKey &&
+        now - cashbookLedgerNavRef.current.ts < 700
+      ) {
+        return;
+      }
+      cashbookLedgerNavRef.current = { key: navKey, ts: now };
+      setQuickShortcut(null);
+      setCashbookReturnTab(isCashBookTab ? activeTab : 'cash-book-unified');
+      setLedgerPreselect((prev) => ({
+        tab: partyType,
+        accountId: partyId,
+        seq: (prev?.seq || 0) + 1,
+      }));
+      setActiveTab(targetTab);
+    },
+    [activeTab, isCashBookTab, ledgerPreselect]
+  );
+
+  const handleBackToCashbook = useCallback(() => {
+    const target = cashbookReturnTab || 'cash-book-unified';
+    setCashbookReturnTab(null);
+    setActiveTab(target);
+  }, [cashbookReturnTab]);
 
   const handleCloseFullScreenInvoice = useCallback(() => {
     const target =
@@ -154,6 +215,7 @@ function AppContent() {
       if (tab === 'users' || tab === 'users-manage' || tab === 'more-options') {
         return false; // Only Super Admin has access to User Management and More Options
       }
+      if (tab === 'quick-access') return true;
       if (tab === 'dashboard') return hasPermission('dashboard');
       if (
         tab === 'items' ||
@@ -183,9 +245,14 @@ function AppContent() {
         tab.startsWith('aging-') ||
         tab === 'recovery-sheet' ||
         tab === 'supplier-payments' ||
+        tab === 'local-udhar-register' ||
         tab === 'staff-salesmen'
       ) {
-        return hasPermission('accounts') || (tab === 'staff-salesmen' && hasPermission('sales'));
+        return (
+          hasPermission('accounts') ||
+          hasPermission('cashbook') ||
+          (tab === 'staff-salesmen' && hasPermission('sales'))
+        );
       }
       if (
         tab === 'sales' ||
@@ -390,10 +457,37 @@ function AppContent() {
     }
   }, [isAuthenticated, fetchSystemData]);
 
-  // Default to Dashboard on fresh login
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const handleRehydrated = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        void fetchSystemData();
+      }, 250);
+    };
+    window.addEventListener('ams-rehydration-completed', handleRehydrated);
+    window.addEventListener('ams-data-synchronized', handleRehydrated);
+    return () => {
+      window.removeEventListener('ams-rehydration-completed', handleRehydrated);
+      window.removeEventListener('ams-data-synchronized', handleRehydrated);
+      if (timer) clearTimeout(timer);
+    };
+  }, [isAuthenticated, fetchSystemData]);
+
+  // Default to Dashboard or Quick Access (if enabled) on fresh login
   useEffect(() => {
     if (user) {
-      setActiveTab('dashboard');
+      let active = true;
+      setActiveTab(getInitialLandingTab());
+      void hydrateQuickAccessConfig().then((cfg) => {
+        if (active && cfg.defaultAfterLogin) {
+          setActiveTab('quick-access');
+        }
+      });
+      return () => {
+        active = false;
+      };
     }
   }, [user?.id]);
 
@@ -451,6 +545,11 @@ function AppContent() {
   // Determine view title & breadcrumbs
   const getHeaderInfo = (): { title: string; crumbs: string[] } => {
     switch (activeTab) {
+      case 'quick-access':
+        return {
+          title: 'Quick Access — My Personalized Daily Shortcuts',
+          crumbs: ['Workspace', 'Quick Access'],
+        };
       case 'dashboard':
         return {
           title: 'Executive Store Dashboard — Real-Time ERP Overview',
@@ -522,6 +621,11 @@ function AppContent() {
         return { title: 'Customer Recovery — Counter & Credit Settlement', crumbs: ['Party & Accounts', 'Customer Recovery'] };
       case 'supplier-payments':
         return { title: 'Supplier Payments — Vendor Bill Settlement & Vouchers', crumbs: ['Party & Accounts', 'Supplier Payments'] };
+      case 'local-udhar-register':
+        return {
+          title: 'Local Udhar Register — Occasional Credit Register & Cashbook Receipts',
+          crumbs: ['Party & Accounts', 'Local Udhar Register'],
+        };
 
       // C. SALES MANAGEMENT
       case 'sales-new':
@@ -656,7 +760,9 @@ function AppContent() {
         return { title: 'Expiry Reports — Pharmaceutical Batch Expiry Controls', crumbs: ['Inventory & Warehouse', 'Expiry Reports'] };
       case 'low-stock':
       case 'inv-low-stock':
-        return { title: 'Low Stock Reports — Reorder Deficit Planning', crumbs: ['Inventory & Warehouse', 'Low Stock Reports'] };
+        return { title: '45-Day Inventory Demand & Low Stock Reports — Replenishment Planning', crumbs: ['Inventory & Warehouse', '45-Day Demand & Low Stock'] };
+      case 'inv-company-product-order':
+        return { title: 'Company-Wise Product Order Page — Printable A4 Catalogue', crumbs: ['Inventory & Purchase', 'Company Product Order'] };
       case 'near-expiry':
       case 'inv-near-expiry':
         return { title: 'Near Expiry Items — 30/60/90 Day Early Warning Batches', crumbs: ['Inventory & Warehouse', 'Near Expiry'] };
@@ -869,6 +975,7 @@ function AppContent() {
     'inv-expired': 'inv-expired',
     'low-stock': 'inv-low-stock',
     'inv-low-stock': 'inv-low-stock',
+    'inv-company-product-order': 'inv-company-product-order',
     'stock-adjustment': 'inv-adjustment',
     'inv-adjustment': 'inv-adjustment',
     'item-claims': 'inv-adjustment',
@@ -947,6 +1054,43 @@ function AppContent() {
             compact={false}
           />
         )}
+
+        {/* Non-blocking Manual Cloud Backup Prompt Banner */}
+        {!isFullScreenInvoice &&
+          firebaseAuthReady &&
+          !firebaseUser &&
+          !cloudBannerDismissed && (
+            <div className="bg-amber-50 border-b border-amber-200 text-amber-950 px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0 print:hidden">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  {localSyncStatus &&
+                  localSyncStatus.businessDataSummary.salesCount === 0 &&
+                  localSyncStatus.businessDataSummary.purchasesCount === 0 &&
+                  localSyncStatus.businessDataSummary.itemsCount === 0
+                    ? 'Fresh database detected with 0 transactions. Connect your Google Account if you want to manually restore saved Firestore transactions.'
+                    : 'Manual Firestore Cloud Backup is disconnected. Connect your Google Account when you want to manually upload or restore data.'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={firebaseSigningIn}
+                  onClick={() => void signInFirebaseWithGoogle()}
+                  className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer disabled:opacity-60"
+                >
+                  {firebaseSigningIn ? 'Connecting...' : 'Connect Google Cloud Sync'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCloudBannerDismissed(true)}
+                  className="px-2 py-1 rounded text-amber-800 hover:bg-amber-100 font-semibold cursor-pointer"
+                >
+                  Later
+                </button>
+              </div>
+            </div>
+          )}
 
         {/* Non-Destructive Quick Account & Voucher Shortcuts Bar */}
         {!isSalesInvoiceTab &&
@@ -1074,6 +1218,14 @@ function AppContent() {
             </div>
           ) : (
             <>
+              {/* PERSONALIZED QUICK ACCESS (MY SHORTCUTS) */}
+              {activeTab === 'quick-access' && (
+                <QuickAccessView
+                  onSelectTab={handleSelectTab}
+                  canAccessTab={canAccessTab}
+                />
+              )}
+
               {/* EXECUTIVE DASHBOARD */}
               {activeTab === 'dashboard' && (
                 <DashboardView
@@ -1143,19 +1295,47 @@ function AppContent() {
               )}
 
               {/* B. PARTY & ACCOUNTS + E. FINANCIAL MANAGEMENT */}
-              {(activeTab === 'cash-book-unified' || activeTab === 'cash-book-Daily') && (
-                <CashBookModuleView
-                  onNavigateToCustomerLedger={() => setActiveTab('party-ledger')}
-                  onNavigateToSupplierLedger={() => setActiveTab('ledger-supplier')}
-                />
+              {(isCashBookTab || cashbookReturnTab !== null) && (
+                <div className={isCashBookTab ? 'block' : 'hidden'}>
+                  <CashBookModuleView
+                    isActive={isCashBookTab}
+                    onNavigateToCustomerLedger={(customerId) =>
+                      handleNavigateFromCashbookToLedger('customer', customerId)
+                    }
+                    onNavigateToSupplierLedger={(supplierId) =>
+                      handleNavigateFromCashbookToLedger('supplier', supplierId)
+                    }
+                  />
+                </div>
               )}
               {(activeTab === 'coa-hierarchy' || activeTab === 'account-groups') && (
                 <ChartOfAccountsView />
               )}
-              {(activeTab === 'ledger-customer' || activeTab === 'party-ledger') && (
-                <LedgersWorkspaceView initialTab="customer" />
+              {activeTab === 'local-udhar-register' && (
+                <LocalUdharRegisterView
+                  onOpenCashBook={() => handleSelectTab('cash-book-unified')}
+                />
               )}
-              {activeTab === 'ledger-supplier' && <LedgersWorkspaceView initialTab="supplier" />}
+              {(activeTab === 'ledger-customer' || activeTab === 'party-ledger') && (
+                <LedgersWorkspaceView
+                  initialTab="customer"
+                  initialAccountId={
+                    ledgerPreselect?.tab === 'customer' ? ledgerPreselect.accountId : null
+                  }
+                  preselectSeq={ledgerPreselect?.seq || 0}
+                  onBackToCashbook={cashbookReturnTab ? handleBackToCashbook : undefined}
+                />
+              )}
+              {activeTab === 'ledger-supplier' && (
+                <LedgersWorkspaceView
+                  initialTab="supplier"
+                  initialAccountId={
+                    ledgerPreselect?.tab === 'supplier' ? ledgerPreselect.accountId : null
+                  }
+                  preselectSeq={ledgerPreselect?.seq || 0}
+                  onBackToCashbook={cashbookReturnTab ? handleBackToCashbook : undefined}
+                />
+              )}
               {(activeTab === 'ledger-general' || activeTab === 'general-ledger') && (
                 <LedgersWorkspaceView initialTab="general" />
               )}
@@ -1520,11 +1700,11 @@ export default function App() {
   }
 
   return (
-    <FirebaseProvider>
-      <AuthProvider>
+    <AuthProvider>
+      <FirebaseProvider>
         <AppContent />
-      </AuthProvider>
-    </FirebaseProvider>
+      </FirebaseProvider>
+    </AuthProvider>
   );
 }
 

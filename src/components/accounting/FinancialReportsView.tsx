@@ -47,6 +47,11 @@ export const FinancialReportsView: React.FC<FinancialReportsViewProps> = ({
   const [accounts, setAccounts] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [reportData, setReportData] = useState<any>(null);
+  const [receivableSummary, setReceivableSummary] = useState<{
+    monthlyCustomerReceivable: number;
+    localUdharReceivable: number;
+    grandTotalReceivable: number;
+  } | null>(null);
   const reportPrintRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -63,12 +68,24 @@ export const FinancialReportsView: React.FC<FinancialReportsViewProps> = ({
   const loadReport = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api.getFinancialReport(activeReport, {
-        startDate: startDate || undefined,
-        endDate: endDate || undefined,
-        accountId: accountId !== 'all' ? accountId : undefined,
-      });
+      const [res, udharRes] = await Promise.all([
+        api.getFinancialReport(activeReport, {
+          startDate: startDate || undefined,
+          endDate: endDate || undefined,
+          accountId: accountId !== 'all' ? accountId : undefined,
+        }),
+        activeReport === 'customer-outstanding'
+          ? api.getLocalUdharRegister().catch(() => null)
+          : Promise.resolve(null),
+      ]);
       setReportData(res);
+      if (udharRes?.receivables) {
+        setReceivableSummary({
+          monthlyCustomerReceivable: Number(udharRes.receivables.monthlyCustomerReceivable || 0),
+          localUdharReceivable: Number(udharRes.receivables.localUdharReceivable || 0),
+          grandTotalReceivable: Number(udharRes.receivables.grandTotalReceivable || 0),
+        });
+      }
     } catch (err) {
       console.error('Error loading financial report:', err);
     } finally {
@@ -916,6 +933,43 @@ export const FinancialReportsView: React.FC<FinancialReportsViewProps> = ({
                 {(reportData.rows || []).length} Accounts
               </span>
             </div>
+            {activeReport === 'customer-outstanding' && receivableSummary && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 bg-slate-50 border-b border-slate-200 text-xs">
+                <div className="px-3 py-2 rounded-lg bg-white border border-slate-200">
+                  <div className="text-[11px] font-semibold text-slate-500">
+                    Monthly Customer Receivable
+                  </div>
+                  <div className="font-mono font-bold text-slate-900 text-sm mt-0.5">
+                    Rs.{' '}
+                    {receivableSummary.monthlyCustomerReceivable.toLocaleString('en-PK', {
+                      minimumFractionDigits: 2,
+                    })}
+                  </div>
+                </div>
+                <div className="px-3 py-2 rounded-lg bg-amber-50/70 border border-amber-200">
+                  <div className="text-[11px] font-semibold text-amber-800">
+                    Local Udhar Receivable
+                  </div>
+                  <div className="font-mono font-bold text-amber-900 text-sm mt-0.5">
+                    Rs.{' '}
+                    {receivableSummary.localUdharReceivable.toLocaleString('en-PK', {
+                      minimumFractionDigits: 2,
+                    })}
+                  </div>
+                </div>
+                <div className="px-3 py-2 rounded-lg bg-emerald-50/70 border border-emerald-200">
+                  <div className="text-[11px] font-semibold text-emerald-800">
+                    Grand Total Receivable
+                  </div>
+                  <div className="font-mono font-bold text-emerald-900 text-sm mt-0.5">
+                    Rs.{' '}
+                    {receivableSummary.grandTotalReceivable.toLocaleString('en-PK', {
+                      minimumFractionDigits: 2,
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>

@@ -2069,9 +2069,18 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
 
     const customerName = String(body.customer_name || customer.account_name || 'Walk-in Cash Customer').trim();
     const buyerName = String(body.buyer_name || '').trim();
-    const customerFilerStatus = ['Filer', 'Non-Filer', 'Exempt'].includes(String(body.customer_filer_status))
-      ? String(body.customer_filer_status)
-      : String(customer.filer_status || 'Filer');
+    const rawDbFiler = String(customer.filer_status || '').trim();
+    const rawBodyFiler = String(body.customer_filer_status || '').trim();
+    const isCustomerTaxExempt = /exempt/i.test(rawDbFiler) || /exempt/i.test(rawBodyFiler);
+    const customerFilerStatus: 'Filer' | 'Non-Filer' | 'Exempt' = isCustomerTaxExempt
+      ? 'Exempt'
+      : /non[-_\s]*filer/i.test(rawBodyFiler)
+      ? 'Non-Filer'
+      : /^filer$/i.test(rawBodyFiler)
+      ? 'Filer'
+      : /non[-_\s]*filer/i.test(rawDbFiler)
+      ? 'Non-Filer'
+      : 'Filer';
 
     const rawItems = Array.isArray(body.items)
       ? body.items
@@ -2313,17 +2322,20 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
       const taxType = resolvedLineTax.tax_type;
       const taxValue = resolvedLineTax.tax_value;
       const taxPercent = resolvedLineTax.tax_percent;
-      // CRITICAL TAX RULE: Tax is ALWAYS calculated on ORIGINAL grossAmount BEFORE discounts (covers packs & loose quantities)
-      let taxAmount = calculateLineTax({
-        grossAmount,
-        quantity,
-        looseQuantity,
-        unitsPerPack: parsed.unitsPerPack,
-        taxType,
-        taxValue,
-        taxPercent,
-      });
+      // CRITICAL TAX RULE: If Customer is Tax Exempted, SalesTax = 0. Otherwise calculate on ORIGINAL grossAmount BEFORE discounts.
+      let taxAmount = isCustomerTaxExempt
+        ? 0
+        : calculateLineTax({
+            grossAmount,
+            quantity,
+            looseQuantity,
+            unitsPerPack: parsed.unitsPerPack,
+            taxType,
+            taxValue,
+            taxPercent,
+          });
       if (
+        !isCustomerTaxExempt &&
         isExcelImport &&
         line.exact_tax_amount !== undefined &&
         line.exact_tax_amount !== null &&
@@ -2458,7 +2470,7 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
 
       grossTotal = round2(grossTotal + grossAmount);
       itemDiscountTotal = round2(itemDiscountTotal + discountAmount);
-      totalGst = round2(totalGst + taxAmount);
+      totalGst = isCustomerTaxExempt ? 0 : round2(totalGst + taxAmount);
 
       processedLines.push({
         itemId,
@@ -2543,42 +2555,44 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
     const taxableAmount = round2(grossTotal - totalDiscountAmount);
 
     // Advance Tax calculation (auto-enabled when advance_tax_settings.status is Active, matching Purchase logic)
+    // PRIORITY RULE: If Customer is marked as Tax Exempted, SalesTax = 0, AdvanceTax = 0, TotalTax = 0.
     const taxSettings = db
       .prepare('SELECT * FROM advance_tax_settings ORDER BY id DESC LIMIT 1')
       .get() as Record<string, unknown> | undefined;
 
     const settingsActive = !taxSettings || String(taxSettings.status || 'Active') === 'Active';
-    const advanceTaxApplicable =
-      body.advance_tax_applicable !== undefined
-        ? body.advance_tax_applicable
-          ? 1
-          : 0
-        : body.is_excel_import === true
-          ? Number(body.exact_advance_tax_amount || 0) > 0
-            ? 1
-            : 0
-          : settingsActive
-            ? 1
-            : 0;
-    const isTaxOverridden = body.is_tax_overridden ? 1 : 0;
+    const advanceTaxApplicable = isCustomerTaxExempt
+      ? 0
+      : body.advance_tax_applicable !== undefined
+      ? body.advance_tax_applicable
+        ? 1
+        : 0
+      : body.is_excel_import === true
+      ? Number(body.exact_advance_tax_amount || 0) > 0
+        ? 1
+        : 0
+      : settingsActive
+      ? 1
+      : 0;
+    const isTaxOverridden = isCustomerTaxExempt ? 0 : body.is_tax_overridden ? 1 : 0;
     const taxOverrideReason = body.tax_override_reason ? String(body.tax_override_reason).trim() : null;
     const taxOverrideAuthorizedBy = body.tax_override_authorized_by
       ? String(body.tax_override_authorized_by).trim()
       : null;
 
     let configuredRate = 0;
-    if (settingsActive) {
+    if (!isCustomerTaxExempt && settingsActive) {
       if (customerFilerStatus === 'Filer') {
         configuredRate = round2(Number(taxSettings?.filer_rate ?? 0.5));
       } else if (customerFilerStatus === 'Non-Filer') {
         configuredRate = round2(Number(taxSettings?.non_filer_rate ?? 2.5));
       } else {
-        configuredRate = round2(Number(taxSettings?.exempt_rate ?? 0));
+        configuredRate = 0;
       }
     }
 
     let advanceTaxRate = 0;
-    if (advanceTaxApplicable) {
+    if (!isCustomerTaxExempt && advanceTaxApplicable) {
       if (isTaxOverridden && body.advance_tax_rate !== undefined) {
         advanceTaxRate = round2(Math.max(0, Number(body.advance_tax_rate)));
       } else {
@@ -2591,10 +2605,12 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
     if (taxBasis === 'taxable_amount') baseForAdvanceTax = taxableAmount;
     else if (taxBasis === 'gross_amount') baseForAdvanceTax = grossTotal;
 
-    let advanceTaxAmount = advanceTaxApplicable
-      ? round2((baseForAdvanceTax * advanceTaxRate) / 100)
-      : 0;
+    let advanceTaxAmount =
+      !isCustomerTaxExempt && advanceTaxApplicable
+        ? round2((baseForAdvanceTax * advanceTaxRate) / 100)
+        : 0;
     if (
+      !isCustomerTaxExempt &&
       body.is_excel_import === true &&
       body.exact_advance_tax_amount !== undefined &&
       body.exact_advance_tax_amount !== null &&
@@ -2605,7 +2621,13 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
       advanceTaxAmount = round2(Math.max(0, Number(body.exact_advance_tax_amount)));
     }
 
-    const totalTaxAmount = round2(totalGst + advanceTaxAmount);
+    if (isCustomerTaxExempt) {
+      totalGst = 0;
+      advanceTaxRate = 0;
+      advanceTaxAmount = 0;
+    }
+
+    const totalTaxAmount = isCustomerTaxExempt ? 0 : round2(totalGst + advanceTaxAmount);
     const netTotal = round2(taxableAmount + totalTaxAmount);
 
     // Customer previous balance before this invoice

@@ -96,6 +96,7 @@ export interface CashBookBreakdownResponse {
     voucher_number: string;
     voucher_date: string;
     amount: number;
+    head_account_id?: number;
     payer_name: string;
     payer_code: string;
     account_group: string;
@@ -109,6 +110,7 @@ export interface CashBookBreakdownResponse {
     voucher_number: string;
     voucher_date: string;
     amount: number;
+    head_account_id?: number;
     payee_name: string;
     payee_code: string;
     account_group: string;

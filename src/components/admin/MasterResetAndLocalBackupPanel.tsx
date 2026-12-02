@@ -416,7 +416,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
       if (data.dbResetEpoch) {
         await offlineStorage.purgeBusinessDataForReset(String(data.dbResetEpoch));
       }
-      await offlineSyncManager.syncNow({ manualTrigger: true }).catch(() => {});
+      await offlineSyncManager.refreshPendingCount().catch(() => {});
       setBanner({
         type: 'success',
         message: data.message || 'Database successfully restored from local backup!',
@@ -477,7 +477,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
       if (data.dbResetEpoch) {
         await offlineStorage.purgeBusinessDataForReset(String(data.dbResetEpoch));
       }
-      await offlineSyncManager.syncNow({ manualTrigger: true }).catch(() => {});
+      await offlineSyncManager.refreshPendingCount().catch(() => {});
       setBanner({
         type: 'success',
         message: `${data.message} Pre-reset backup saved as: ${data.pre_reset_backup?.file_name || 'Verified .db'}`,

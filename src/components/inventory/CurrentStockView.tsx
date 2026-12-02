@@ -792,7 +792,12 @@ export const CurrentStockView: React.FC = () => {
                             </span>
                           </td>
                           <td className="px-3 py-1.5 whitespace-nowrap border-r border-slate-800/80 text-right font-black text-emerald-300">
-                            {fullPackQty} pk
+                            <div>{fullPackQty} pk</div>
+                            {Number((item as any).gift_stock_packs || 0) > 0 && (
+                              <div className="text-[9px] font-sans font-bold text-amber-300">
+                                Normal: {Number((item as any).normal_stock_packs || 0)} | Gift: +{Number((item as any).gift_stock_packs || 0)}
+                              </div>
+                            )}
                           </td>
                           <td className="px-2.5 py-1.5 whitespace-nowrap border-r border-slate-800/80 text-right text-slate-300">
                             {formatPKR(item.weighted_avg_purchase_rate, false)}

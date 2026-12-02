@@ -40,6 +40,56 @@ export function buildReportPdfFilename(title: string, dateInput?: string | Date 
 }
 
 /**
+ * Builds the standardized Cashbook Receipt/Payment Voucher PDF filename:
+ * Format: `Voucher_[VoucherNumber]_[PartyName].pdf`
+ * Examples:
+ * - `Voucher_33_Manzoor.pdf`
+ * - `Voucher_34_Abdul_Rahman.pdf`
+ * - `Voucher_35_Al_Madina_Medical.pdf`
+ */
+export function buildCashbookVoucherPdfFilename(
+  voucherNumber?: unknown,
+  partyName?: unknown
+): string {
+  const cleanVoucherNo =
+    String(voucherNumber ?? '')
+      .trim()
+      .replace(/^#/, '')
+      .replace(/[\\/:*?"<>|\u0000-\u001F]+/g, '')
+      .replace(/\s+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 40) || '0';
+
+  const rawParty = String(partyName ?? '').trim();
+  const cleanParty =
+    (rawParty && rawParty !== '—' ? rawParty : 'Party')
+      .replace(/[\\/:*?"<>|\u0000-\u001F]+/g, '')
+      .replace(/\s+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 80) || 'Party';
+
+  return `Voucher_${cleanVoucherNo}_${cleanParty}.pdf`;
+}
+
+/**
+ * Triggers a clean browser download for a generated PDF Blob with the exact filename.
+ */
+export function triggerPdfDownload(blob: Blob, filename: string): void {
+  const safeName = filename.toLowerCase().endsWith('.pdf') ? filename : `${filename}.pdf`;
+  const objectUrl = URL.createObjectURL(blob);
+  const downloadLink = document.createElement('a');
+  downloadLink.href = objectUrl;
+  downloadLink.download = safeName;
+  downloadLink.style.display = 'none';
+  document.body.appendChild(downloadLink);
+  downloadLink.click();
+  document.body.removeChild(downloadLink);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+}
+
+/**
  * Builds the direct WhatsApp Desktop protocol URI (whatsapp://send?...) so the OS opens
  * the installed WhatsApp app directly without opening Google Chrome or a browser chooser.
  */
@@ -134,6 +184,10 @@ export async function generatePdfFromPrintElement(
       ? 220
       : paperSize === '80mm'
       ? 302
+      : paperSize === 'a5'
+      ? orientation === 'landscape'
+        ? 794
+        : 559
       : orientation === 'landscape'
       ? 1122
       : 794;
@@ -255,17 +309,30 @@ export async function generatePdfFromPrintElement(
       return { blob, file, filename };
     }
 
-    // A4 Portrait (210x297mm) or A4 Landscape (297x210mm) with clean multi-page slicing
-    const pageW = orientation === 'landscape' ? 297 : 210;
-    const pageH = orientation === 'landscape' ? 210 : 297;
-    const marginMm = 8;
+    // A5 (148x210mm) or A4 (210x297mm) with clean multi-page slicing
+    const isA5 = paperSize === 'a5';
+    const pageW = isA5
+      ? orientation === 'landscape'
+        ? 210
+        : 148
+      : orientation === 'landscape'
+      ? 297
+      : 210;
+    const pageH = isA5
+      ? orientation === 'landscape'
+        ? 148
+        : 210
+      : orientation === 'landscape'
+      ? 210
+      : 297;
+    const marginMm = isA5 ? 6 : 8;
     const printableW = pageW - marginMm * 2;
     const printableH = pageH - marginMm * 2;
 
     const pdf = new jsPDF({
       orientation,
       unit: 'mm',
-      format: 'a4',
+      format: isA5 ? 'a5' : 'a4',
       compress: true,
     });
 
@@ -317,7 +384,7 @@ export async function generatePdfFromPrintElement(
         const sliceHeightMm = currentSlicePx / pxPerMm;
 
         if (pageIdx > 0) {
-          pdf.addPage('a4', orientation);
+          pdf.addPage(isA5 ? 'a5' : 'a4', orientation);
         }
         pdf.addImage(
           sliceImg,

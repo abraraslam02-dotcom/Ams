@@ -20,12 +20,12 @@
   }
 
   @page thermal-80-page {
-    size: 80mm auto;
+    size: 80mm 297mm;
     margin: 0mm;
   }
 
   @page thermal-58-page {
-    size: 58mm auto;
+    size: 58mm 297mm;
     margin: 0mm;
   }
 

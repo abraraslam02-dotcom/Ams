@@ -4,12 +4,14 @@ import {
   Users2, ShieldCheck, LogOut, CheckCircle2, AlertTriangle, Download, Database, SlidersHorizontal, Cloud, HardDrive, X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { useFirebase } from '../../context/FirebaseContext';
 import { DatabaseDiagnostics } from '../../types/database';
 import { OperatingModeStatus } from '../../types/system';
 import { offlineSyncManager, SyncState } from '../../services/offlineSyncManager';
 import { APP_VERSION, CLIENT_BUILD_ID } from '../../utils/appVersion';
 import { formatAppDate, formatAppDateTime, formatPKTShortTime } from '../../utils/formatters';
 import { FirebaseCloudPanel } from '../firebase/FirebaseCloudPanel';
+import { SyncStatusBadge } from '../common/SyncStatusBadge';
 
 interface TopHeaderProps {
   currentViewTitle: string;
@@ -31,6 +33,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   onNavigateToUsers, onNavigateToMoreOptions, onNavigateToOperatingMode, onNavigateToAudit, onNavigateToClearDemoData, compact = false,
 }) => {
   const { user, isSuperAdmin, logout } = useAuth();
+  const { firebaseUser, syncProgress } = useFirebase();
   const [now, setNow] = useState(new Date());
   const [menuOpen, setMenuOpen] = useState(false);
   const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
@@ -194,16 +197,37 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           <span className="font-semibold text-slate-800">{time}</span>
         </div>
 
-        {/* Dedicated Manual Firebase Sync Button */}
+        {/* Dedicated Manual Firebase Cloud Sync Button */}
         <button
           type="button"
           onClick={() => setManualSyncModalOpen(true)}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold shadow-xs cursor-pointer transition-colors"
-          title="Open Manual Firebase Synchronization (Upload, Restore, Last Sync, Status & Errors)"
+          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-white text-xs font-extrabold shadow-xs cursor-pointer transition-colors ${
+            !firebaseUser
+              ? 'bg-amber-600 hover:bg-amber-700'
+              : syncProgress.active
+              ? 'bg-indigo-600 hover:bg-indigo-700'
+              : 'bg-emerald-600 hover:bg-emerald-700'
+          }`}
+          title="Open Manual Firebase Cloud Sync & Recovery (Manual Upload & Safe Restore)"
         >
-          <Cloud className="w-3.5 h-3.5" />
-          <span className="whitespace-nowrap">Manual Sync</span>
+          {syncProgress.active ? (
+            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Cloud className="w-3.5 h-3.5" />
+          )}
+          <span className="whitespace-nowrap">
+            {!firebaseUser
+              ? 'Connect Cloud Sync'
+              : syncProgress.active
+              ? syncProgress.operation === 'restore'
+                ? 'Restoring Cloud...'
+                : 'Uploading Cloud...'
+              : 'Manual Cloud Sync'}
+          </span>
         </button>
+
+        {/* Manual Synchronization Queue, Progress & History Modal Trigger */}
+        <SyncStatusBadge />
 
         {/* Operating Mode & Manual Backup/Sync Indicator Popover */}
         <div className="relative" ref={syncRef}>
@@ -227,18 +251,18 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           </button>
 
           {syncPopoverOpen && (
-            <div className="absolute right-0 top-full mt-2 w-84 bg-white rounded-xl border border-slate-200 shadow-2xl p-4 z-50 text-xs text-slate-700">
+            <div className="absolute right-0 top-full mt-2 w-88 bg-white rounded-xl border border-slate-200 shadow-2xl p-4 z-50 text-xs text-slate-700">
               <div className="space-y-2 mb-3">
                 <div className="flex justify-between items-center py-1.5 px-2.5 rounded-lg bg-slate-50">
                   <span className="text-slate-500 font-medium">Operating Mode:</span>
-                  <span className={`font-extrabold ${isOfflineMode ? 'text-amber-700' : 'text-emerald-700'}`}>
-                    {activeMode} MODE
+                  <span className={`font-extrabold ${isOfflineMode || !syncState.isOnline ? 'text-amber-700' : 'text-emerald-700'}`}>
+                    {!syncState.isOnline ? 'OFFLINE (NO INTERNET)' : `${activeMode} MODE`}
                   </span>
                 </div>
                 <div className="flex justify-between items-center py-1.5 px-2.5 rounded-lg bg-slate-50">
                   <span className="text-slate-500 font-medium">Primary Database:</span>
                   <span className="font-semibold text-emerald-700">
-                    Local SQLite (100% Offline-First)
+                    Local Database (100% Offline-First)
                   </span>
                 </div>
                 <div className="flex justify-between items-center py-1.5 px-2.5 rounded-lg bg-slate-50">
@@ -246,15 +270,20 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                   <span className="font-semibold text-slate-800">{formattedLastBackup}</span>
                 </div>
                 <div className="flex justify-between items-center py-1.5 px-2.5 rounded-lg bg-slate-50">
-                  <span className="text-slate-500 font-medium">Last Cloud Sync:</span>
+                  <span className="text-slate-500 font-medium">Last Manual Sync:</span>
                   <span className="font-semibold text-slate-800">{formattedLastSync}</span>
                 </div>
                 <div className="flex justify-between items-center py-1.5 px-2.5 rounded-lg bg-slate-50">
-                  <span className="text-slate-500 font-medium">Local Saved / Pending Sync:</span>
+                  <span className="text-slate-500 font-medium">Pending Sync Queue:</span>
                   <span className="font-mono font-bold text-slate-900">
                     {syncState.localSavedCount} Local / {syncState.pendingSyncCount || pendingChanges} Pending
                   </span>
                 </div>
+                {syncState.statusMessage && (
+                  <div className="py-1.5 px-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-medium">
+                    {syncState.statusMessage}
+                  </div>
+                )}
                 {syncState.syncErrorCount > 0 && (
                   <div className="flex justify-between items-center py-1.5 px-2.5 rounded-lg bg-rose-50 border border-rose-200">
                     <span className="text-rose-700 font-semibold">Sync Errors:</span>
@@ -269,23 +298,49 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                 )}
               </div>
 
-              {isSuperAdmin && onNavigateToOperatingMode ? (
+              <div className="space-y-2">
                 <button
                   type="button"
+                  disabled={!isSuperAdmin || !syncState.isOnline || syncState.syncStatus === 'syncing'}
                   onClick={() => {
-                    setSyncPopoverOpen(false);
-                    onNavigateToOperatingMode();
+                    if (!isSuperAdmin) return;
+                    void offlineSyncManager.syncNow({ manualTrigger: true });
                   }}
-                  className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer transition-colors"
+                  title={
+                    isSuperAdmin
+                      ? 'Trigger Manual Sync Now'
+                      : 'Super Admin permission required to trigger Manual Sync'
+                  }
+                  className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 text-white font-bold cursor-pointer disabled:cursor-not-allowed transition-colors"
                 >
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Open Super Admin Mode &amp; Backup Panel</span>
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncState.syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                  <span>
+                    {syncState.syncStatus === 'syncing'
+                      ? 'Synchronizing...'
+                      : isSuperAdmin
+                      ? `Manual Sync Now (${syncState.pendingCount} Pending)`
+                      : `Manual Sync (Super Admin Only • ${syncState.pendingCount} Pending)`}
+                  </span>
                 </button>
-              ) : (
-                <div className="text-[11px] text-slate-500 bg-slate-50 rounded-lg p-2 text-center">
-                  Manual Control Only — Mode switching &amp; Backup/Sync are controlled by Super Admin.
-                </div>
-              )}
+
+                {isSuperAdmin && onNavigateToOperatingMode ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSyncPopoverOpen(false);
+                      onNavigateToOperatingMode();
+                    }}
+                    className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer transition-colors"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Open Super Admin Mode &amp; Backup Panel</span>
+                  </button>
+                ) : (
+                  <div className="text-[11px] text-slate-500 bg-slate-50 rounded-lg p-2 text-center">
+                    Manual Sync Only — Synchronization runs strictly when Super Admin presses SYNC.
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -349,10 +404,10 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                 <Cloud className="w-5 h-5 text-indigo-400" />
                 <div>
                   <h3 className="text-sm font-bold">
-                    Manual Firebase Business Data Synchronization
+                    Manual Firebase Cloud Sync &amp; Recovery
                   </h3>
                   <p className="text-[11px] text-slate-300">
-                    100% Offline-First Local SQLite Primary Database • Manual Upload &amp; Restore Only
+                    Local SQLite Primary Database • Manual Upload &amp; Safe Restore Only (Zero Auto-Sync)
                   </p>
                 </div>
               </div>

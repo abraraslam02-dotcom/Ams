@@ -29,15 +29,62 @@ function buildOfflineFirstSwScript(assetUrls: string[], buildHash: string): stri
   ];
   const uniqueUrls = Array.from(new Set(baseUrls));
 
-  return `// AMS Service Worker v16 (Build ${buildHash} - Network-First Auto-Updating App Shell)
-const SW_VERSION = 'ams-sw-v16-${buildHash}';
-const RUNTIME_CACHE = 'ams-runtime-v16-${buildHash}';
+  return `// AMS Service Worker v17 (Build ${buildHash} - Offline-First App Shell with Safe Cache Migration)
+const SW_VERSION = 'ams-sw-v17-${buildHash}';
+const RUNTIME_CACHE = 'ams-runtime-v17-${buildHash}';
+const FONT_CACHE = 'ams-fonts-v17';
 const PRECACHE_URLS = ${JSON.stringify(uniqueUrls, null, 2)};
+
+async function migrateExistingRuntimeCache(targetCache) {
+  try {
+    const keys = await caches.keys();
+    const prevCaches = keys.filter(
+      (k) => k !== RUNTIME_CACHE && k !== FONT_CACHE && k.startsWith('ams-runtime-')
+    );
+    for (const prevKey of prevCaches) {
+      try {
+        const oldCache = await caches.open(prevKey);
+        const requests = await oldCache.keys();
+        for (const req of requests) {
+          const existing = await targetCache.match(req);
+          if (!existing) {
+            const res = await oldCache.match(req);
+            if (res && res.status === 200) {
+              await targetCache.put(req, res.clone());
+            }
+          }
+        }
+      } catch (e) {}
+    }
+  } catch (e) {}
+}
+
+async function matchFromAnyCache(req, pathname) {
+  const cache = await caches.open(RUNTIME_CACHE);
+  let matched = await cache.match(req);
+  if (matched) return matched;
+  if (pathname) {
+    matched = await cache.match(pathname, { ignoreSearch: true });
+    if (matched) return matched;
+  }
+  matched = await cache.match(req, { ignoreSearch: true });
+  if (matched) return matched;
+
+  const allKeys = await caches.keys();
+  for (const key of allKeys) {
+    if (key === RUNTIME_CACHE) continue;
+    const other = await caches.open(key);
+    matched = (await other.match(req)) || (pathname ? await other.match(pathname, { ignoreSearch: true }) : null) || (await other.match(req, { ignoreSearch: true }));
+    if (matched) return matched;
+  }
+  return null;
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     try {
       const cache = await caches.open(RUNTIME_CACHE);
+      await migrateExistingRuntimeCache(cache);
       await Promise.allSettled(
         PRECACHE_URLS.map(async (url) => {
           try {
@@ -60,12 +107,12 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
-    let deletedLegacyCache = false;
     try {
+      const targetCache = await caches.open(RUNTIME_CACHE);
+      await migrateExistingRuntimeCache(targetCache);
       const keys = await caches.keys();
       for (const key of keys) {
-        if (key !== RUNTIME_CACHE) {
-          deletedLegacyCache = true;
+        if (key !== RUNTIME_CACHE && key !== FONT_CACHE) {
           await caches.delete(key);
         }
       }
@@ -77,14 +124,9 @@ self.addEventListener('activate', (event) => {
             type: 'AMS_SW_ACTIVATED',
             version: SW_VERSION,
             buildHash: '${buildHash}',
-            deletedLegacy: deletedLegacyCache,
+            deletedLegacy: false,
           });
         } catch (e) {}
-        if (deletedLegacyCache && 'navigate' in client && client.url) {
-          try {
-            await client.navigate(client.url);
-          } catch (e) {}
-        }
       }
     } catch (err) {}
   })());
@@ -94,6 +136,26 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
   }
+  if (event.data && event.data.type === 'WARM_URLS' && Array.isArray(event.data.urls)) {
+    event.waitUntil((async () => {
+      try {
+        const cache = await caches.open(RUNTIME_CACHE);
+        await Promise.allSettled(
+          event.data.urls.map(async (u) => {
+            try {
+              const existing = await cache.match(u);
+              if (!existing) {
+                const res = await fetch(u, { credentials: 'same-origin' });
+                if (res && res.status === 200 && !res.redirected) {
+                  await cache.put(u, res.clone());
+                }
+              }
+            } catch (e) {}
+          })
+        );
+      } catch (e) {}
+    })());
+  }
 });
 
 self.addEventListener('fetch', (event) => {
@@ -101,7 +163,31 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
+
+  // Cache cross-origin Google Fonts with safe offline fallback so offline startup never stalls on font requests
+  if (url.origin !== self.location.origin) {
+    if (url.hostname.includes('fonts.googleapis.com') || url.hostname.includes('fonts.gstatic.com')) {
+      event.respondWith((async () => {
+        const fontCache = await caches.open(FONT_CACHE);
+        const cachedFont = await fontCache.match(req);
+        if (cachedFont) return cachedFont;
+        try {
+          const res = await fetch(req);
+          if (res && res.ok) {
+            await fontCache.put(req, res.clone());
+          }
+          return res;
+        } catch (e) {
+          return new Response('/* offline font fallback */', {
+            status: 200,
+            headers: { 'Content-Type': 'text/css; charset=utf-8' },
+          });
+        }
+      })());
+    }
+    return;
+  }
+
   if (
     url.pathname.startsWith('/__') ||
     url.pathname.startsWith('/api/') ||
@@ -114,9 +200,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navigation requests (HTML app shell): pass req directly (never override RequestInit on navigate mode, which throws TypeError in Chromium/Edge)
-  // Server sends Cache-Control: no-store on all HTML responses so fetch(req) always hits the network when online.
-  const isNav = req.mode === 'navigate' || (req.headers.get('accept') || '').includes('text/html');
+  // Navigation requests (HTML app shell)
+  const acceptHeader = req.headers.get('accept') || '';
+  const isNav = req.mode === 'navigate' || acceptHeader.includes('text/html');
   if (isNav) {
     event.respondWith((async () => {
       try {
@@ -137,28 +223,36 @@ self.addEventListener('fetch', (event) => {
       } catch (err) {
         // Offline fallback
       }
-      const cache = await caches.open(RUNTIME_CACHE);
-      const cachedExact = await cache.match(req, { ignoreSearch: true });
+      const cachedExact = await matchFromAnyCache(req, url.pathname);
       if (cachedExact) return cachedExact;
       if (url.pathname.startsWith('/salesman')) {
-        const cachedSalesman = await cache.match('/salesman', { ignoreSearch: true });
+        const cachedSalesman = await matchFromAnyCache(req, '/salesman');
         if (cachedSalesman) return cachedSalesman;
       }
-      const cachedIndex = await cache.match('/index.html', { ignoreSearch: true });
+      const cachedIndex = await matchFromAnyCache(req, '/index.html');
       if (cachedIndex) return cachedIndex;
-      const cachedRoot = await cache.match('/', { ignoreSearch: true });
+      const cachedRoot = await matchFromAnyCache(req, '/');
       if (cachedRoot) return cachedRoot;
-      return new Response('Offline - App Shell Not Cached Yet', {
-        status: 503,
-        headers: { 'Content-Type': 'text/plain' },
-      });
+      return new Response(
+        '<!doctype html><html><head><meta charset="utf-8"><title>Abrar Medical Store (Offline Mode)</title></head><body style="background:#020617;color:#f8fafc;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;"><div style="text-align:center;padding:24px;"><h2>Abrar Medical Store (Offline Mode)</h2><p>Please open the application once while connected to initialize the offline application cache.</p></div></body></html>',
+        {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        }
+      );
     })());
     return;
   }
 
-  // All static assets & same-origin GET requests: Network-first with no-store & offline cache fallback
+  // All static assets, Vite modules (/src/*, /node_modules/*, /@vite/*, /assets/*) & same-origin GET requests
   event.respondWith((async () => {
     const cache = await caches.open(RUNTIME_CACHE);
+    const isImmutableHashedAsset = url.pathname.startsWith('/assets/');
+    if (isImmutableHashedAsset) {
+      const cachedImmutable = await matchFromAnyCache(req, url.pathname);
+      if (cachedImmutable) return cachedImmutable;
+    }
+
     try {
       const networkResponse = await fetch(req.url, { cache: 'no-store', credentials: 'same-origin' });
       if (
@@ -168,11 +262,32 @@ self.addEventListener('fetch', (event) => {
         !String(networkResponse.url || '').includes('__cookie_check')
       ) {
         cache.put(req, networkResponse.clone()).catch(() => {});
+        if (url.search) {
+          cache.put(url.pathname, networkResponse.clone()).catch(() => {});
+        }
       }
       return networkResponse;
     } catch (err) {
-      const cached = (await cache.match(req)) || (await cache.match(req, { ignoreSearch: true }));
+      const cached = await matchFromAnyCache(req, url.pathname);
       if (cached) return cached;
+
+      if (url.pathname.endsWith('.css') || acceptHeader.includes('text/css')) {
+        return new Response('/* offline stylesheet */', {
+          status: 200,
+          headers: { 'Content-Type': 'text/css; charset=utf-8' },
+        });
+      }
+      if (
+        url.pathname.endsWith('.svg') ||
+        url.pathname.endsWith('.png') ||
+        url.pathname.endsWith('.ico') ||
+        acceptHeader.includes('image/')
+      ) {
+        return new Response('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>', {
+          status: 200,
+          headers: { 'Content-Type': 'image/svg+xml' },
+        });
+      }
       throw err;
     }
   })());

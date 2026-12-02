@@ -12,6 +12,191 @@ function round2(val: number): number {
   return Math.round(val * 100) / 100;
 }
 
+function recalculateEmployeeLedgerRunningBalancesCB(db: any, employeeId: number): void {
+  const rows = db
+    .prepare(`
+      SELECT id, debit_amount, credit_amount
+      FROM employee_financial_ledger
+      WHERE employee_id = ?
+      ORDER BY
+        CASE WHEN transaction_type = 'Opening_Balance' THEN 0 ELSE 1 END ASC,
+        transaction_date ASC,
+        id ASC
+    `)
+    .all(employeeId) as Array<{ id: number; debit_amount: number; credit_amount: number }>;
+
+  let running = 0;
+  const updStmt = db.prepare('UPDATE employee_financial_ledger SET running_balance = ? WHERE id = ?');
+  for (const r of rows) {
+    running = round2(running + (Number(r.credit_amount) || 0) - (Number(r.debit_amount) || 0));
+    updStmt.run(running, r.id);
+  }
+}
+
+function getSingleEmployeeForAccount(db: any, accountId: number): { id: number; employee_code: string; full_name: string } | null {
+  if (!accountId || accountId <= 0) return null;
+  const matches = db
+    .prepare('SELECT id, employee_code, full_name FROM employees WHERE linked_account_id = ?')
+    .all(accountId) as Array<{ id: number; employee_code: string; full_name: string }>;
+  if (matches.length !== 1) return null;
+  return matches[0];
+}
+
+function syncCashBookPostToEmployeeLedger(
+  db: any,
+  params: {
+    voucherId: number;
+    voucherNumber: string;
+    voucherDate: string;
+    headAccountId: number;
+    recAmt: number;
+    payAmt: number;
+    narration: string;
+    journalEntryId: number;
+    createdBy: string;
+  }
+): void {
+  try {
+    const emp = getSingleEmployeeForAccount(db, params.headAccountId);
+    if (!emp) return;
+
+    const existingForJe = db
+      .prepare('SELECT id FROM employee_financial_ledger WHERE journal_entry_id = ? LIMIT 1')
+      .get(params.journalEntryId);
+    if (existingForJe) return;
+
+    const isPayment = params.payAmt > 0;
+    db.prepare(`
+      INSERT INTO employee_financial_ledger (
+        employee_id, transaction_date, transaction_type, reference_code, reference_id,
+        description, debit_amount, credit_amount, running_balance, journal_entry_id, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?)
+    `).run(
+      emp.id,
+      params.voucherDate,
+      isPayment ? 'Cash_Book_Payment' : 'Cash_Book_Receipt',
+      params.voucherNumber,
+      params.voucherId,
+      params.narration,
+      isPayment ? round2(params.payAmt) : 0,
+      isPayment ? 0 : round2(params.recAmt),
+      params.journalEntryId,
+      params.createdBy
+    );
+    recalculateEmployeeLedgerRunningBalancesCB(db, emp.id);
+  } catch {
+    // Non-fatal if employee tables not yet queried
+  }
+}
+
+function syncCashBookUpdateToEmployeeLedger(
+  db: any,
+  params: {
+    voucherId: number;
+    voucherNumber: string;
+    voucherDate: string;
+    headAccountId: number;
+    recAmt: number;
+    payAmt: number;
+    narration: string;
+    journalEntryId: number | null;
+    updatedBy: string;
+  }
+): void {
+  try {
+    const affectedEmpIds = new Set<number>();
+    const existingRows = db
+      .prepare(`
+        SELECT id, employee_id, transaction_type
+        FROM employee_financial_ledger
+        WHERE reference_id = ? AND transaction_type IN ('Cash_Book_Payment', 'Cash_Book_Receipt', 'Direct_Due_Payment')
+      `)
+      .all(params.voucherId) as Array<{ id: number; employee_id: number; transaction_type: string }>;
+
+    const directDueRow = existingRows.find((r) => r.transaction_type === 'Direct_Due_Payment');
+    if (directDueRow) {
+      const isPayment = params.payAmt > 0;
+      db.prepare(`
+        UPDATE employee_financial_ledger
+        SET transaction_date = ?, description = ?, debit_amount = ?, credit_amount = ?
+        WHERE id = ?
+      `).run(
+        params.voucherDate,
+        params.narration,
+        isPayment ? round2(params.payAmt) : 0,
+        isPayment ? 0 : round2(params.recAmt),
+        directDueRow.id
+      );
+      recalculateEmployeeLedgerRunningBalancesCB(db, directDueRow.employee_id);
+      return;
+    }
+
+    for (const row of existingRows) {
+      affectedEmpIds.add(Number(row.employee_id));
+    }
+    if (existingRows.length > 0) {
+      db.prepare(`
+        DELETE FROM employee_financial_ledger
+        WHERE reference_id = ? AND transaction_type IN ('Cash_Book_Payment', 'Cash_Book_Receipt')
+      `).run(params.voucherId);
+    }
+
+    const newEmp = getSingleEmployeeForAccount(db, params.headAccountId);
+    if (newEmp) {
+      const isPayment = params.payAmt > 0;
+      db.prepare(`
+        INSERT INTO employee_financial_ledger (
+          employee_id, transaction_date, transaction_type, reference_code, reference_id,
+          description, debit_amount, credit_amount, running_balance, journal_entry_id, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?)
+      `).run(
+        newEmp.id,
+        params.voucherDate,
+        isPayment ? 'Cash_Book_Payment' : 'Cash_Book_Receipt',
+        params.voucherNumber,
+        params.voucherId,
+        params.narration,
+        isPayment ? round2(params.payAmt) : 0,
+        isPayment ? 0 : round2(params.recAmt),
+        params.journalEntryId ?? null,
+        params.updatedBy
+      );
+      affectedEmpIds.add(newEmp.id);
+    }
+
+    for (const empId of affectedEmpIds) {
+      recalculateEmployeeLedgerRunningBalancesCB(db, empId);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function syncCashBookDeleteToEmployeeLedger(db: any, voucherId: number, journalEntryId: number | null): void {
+  try {
+    const rows = db
+      .prepare(`
+        SELECT id, employee_id
+        FROM employee_financial_ledger
+        WHERE (reference_id = ? OR (? IS NOT NULL AND journal_entry_id = ?))
+          AND transaction_type IN ('Cash_Book_Payment', 'Cash_Book_Receipt', 'Direct_Due_Payment')
+      `)
+      .all(voucherId, journalEntryId, journalEntryId) as Array<{ id: number; employee_id: number }>;
+
+    if (rows.length === 0) return;
+    const empIds = Array.from(new Set(rows.map((r) => Number(r.employee_id))));
+    const delStmt = db.prepare('DELETE FROM employee_financial_ledger WHERE id = ?');
+    for (const r of rows) {
+      delStmt.run(r.id);
+    }
+    for (const empId of empIds) {
+      recalculateEmployeeLedgerRunningBalancesCB(db, empId);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Read-only helper to compute the Head Account's Previous Balance (before this voucher)
  * and Current Balance (immediately after this voucher) plus Payment Mode label for printing.
@@ -919,6 +1104,19 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
       recalculateAccountBalance(debitAccountId);
       recalculateAccountBalance(creditAccountId);
 
+      // 5. Auto-sync to Employee Financial Ledger if head account is dedicated to an employee
+      syncCashBookPostToEmployeeLedger(db, {
+        voucherId: cbVoucherId,
+        voucherNumber: nextVoucherNumber,
+        voucherDate: cleanDate,
+        headAccountId: headAcc.id,
+        recAmt,
+        payAmt,
+        narration: autoNarration,
+        journalEntryId: jeId,
+        createdBy: created_by,
+      });
+
       return {
         id: cbVoucherId,
         voucher_number: nextVoucherNumber,
@@ -1122,6 +1320,19 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
 
       // 4. Recalculate all affected accounts
       touchedAccounts.forEach((accId) => recalculateAccountBalance(accId));
+
+      // 5. Sync employee ledger entry if linked
+      syncCashBookUpdateToEmployeeLedger(db, {
+        voucherId: id,
+        voucherNumber: existing.voucher_number,
+        voucherDate: cleanDate,
+        headAccountId: headAcc.id,
+        recAmt,
+        payAmt,
+        narration: autoNarration,
+        journalEntryId: jeId || null,
+        updatedBy: (req as any).user?.username || 'Super Admin',
+      });
     })();
 
     const rawUpdated = db.prepare('SELECT * FROM cash_book_vouchers WHERE id = ?').get(id) as Record<string, any> | undefined;
@@ -1208,6 +1419,9 @@ cashBookRouter.delete('/vouchers/:id', authenticateToken, (req: Request, res: Re
       recalculateAccountBalance(Number(existing.head_account_id));
       recalculateAccountBalance(Number(existing.cash_bank_account_id));
 
+      // 3b. Reverse any synced employee ledger entry
+      syncCashBookDeleteToEmployeeLedger(db, id, existing.journal_entry_id ? Number(existing.journal_entry_id) : null);
+
       // 4. Record permanent immutable audit history
       recordCashBookAudit({
         voucher_id: id,
@@ -1283,7 +1497,7 @@ cashBookRouter.get('/reports/breakdown', authenticateToken, (req: Request, res: 
     const whoPaidUs = db
       .prepare(`
         SELECT cb.id, cb.voucher_number, cb.voucher_date, cb.receipt_amount as amount,
-               cb.head_account_name as payer_name, cb.head_account_code as payer_code,
+               cb.head_account_id, cb.head_account_name as payer_name, cb.head_account_code as payer_code,
                ha.account_group, ha.phone, cb.cash_bank_account_name as payment_account,
                cb.narration, cb.reference_number
         FROM cash_book_vouchers cb
@@ -1301,7 +1515,7 @@ cashBookRouter.get('/reports/breakdown', authenticateToken, (req: Request, res: 
     const whomDidWePay = db
       .prepare(`
         SELECT cb.id, cb.voucher_number, cb.voucher_date, cb.payment_amount as amount,
-               cb.head_account_name as payee_name, cb.head_account_code as payee_code,
+               cb.head_account_id, cb.head_account_name as payee_name, cb.head_account_code as payee_code,
                ha.account_group, cb.cash_bank_account_name as payment_account,
                cb.category, cb.narration, cb.reference_number
         FROM cash_book_vouchers cb

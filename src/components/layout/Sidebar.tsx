@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 export type UserPermissions = Record<string, any>;
 
 export type NavTabId =
+  | 'quick-access'
   | 'dashboard'
   // A. ITEM MANAGEMENT
   | 'items-master'
@@ -35,6 +36,7 @@ export type NavTabId =
   | 'aging-payables'
   | 'recovery-sheet'
   | 'supplier-payments'
+  | 'local-udhar-register'
   // C. SALES MANAGEMENT
   | 'sales-pos'
   | 'sales-new'
@@ -133,6 +135,7 @@ export type NavTabId =
   | 'inv-near-expiry'
   | 'inv-expired'
   | 'inv-low-stock'
+  | 'inv-company-product-order'
   | 'inv-adjustment'
   | 'inv-transfer'
   | 'inv-ledger'
@@ -314,6 +317,7 @@ interface Accent {
 }
 
 const ACCENTS: Record<string, Accent> = {
+  'quick-access': { tile: 'bg-emerald-500/15 text-emerald-300', tileActive: 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40', text: 'text-emerald-300', bar: 'bg-emerald-400' },
   dashboard: { tile: 'bg-indigo-500/10 text-indigo-300', tileActive: 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/40', text: 'text-indigo-300', bar: 'bg-indigo-400' },
   'group-item-management': { tile: 'bg-sky-500/10 text-sky-300', tileActive: 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40', text: 'text-sky-300', bar: 'bg-sky-400' },
   'group-party-accounts': { tile: 'bg-violet-500/10 text-violet-300', tileActive: 'bg-violet-500/25 text-violet-200 ring-1 ring-violet-400/40', text: 'text-violet-300', bar: 'bg-violet-400' },
@@ -355,6 +359,7 @@ const LEAF_ICON: Partial<Record<NavTabId, IconName>> = {
   'aging-payables': 'trendDown',
   'recovery-sheet': 'cash',
   'supplier-payments': 'coins',
+  'local-udhar-register': 'book',
   'staff-salesmen': 'users',
   'sales-pos': 'pos',
   'sales-return': 'refresh',
@@ -425,6 +430,7 @@ const LEAF_ICON: Partial<Record<NavTabId, IconName>> = {
   'expired-items': 'ban',
   'physical-verification': 'checkClipboard',
   'inv-variant-reports': 'layers',
+  'inv-company-product-order': 'clipboard',
   'crosstab-analytics': 'chart',
   'top-performance-reports': 'trendUp',
   'report-item-reports': 'box',
@@ -477,6 +483,13 @@ interface MenuNode {
 
 const MENU: MenuNode[] = [
   {
+    id: 'quick-access',
+    code: 'QA',
+    label: 'Quick Access',
+    tabId: 'quick-access',
+    icon: 'star',
+  },
+  {
     id: 'dashboard',
     code: '00',
     label: 'Dashboard Overview',
@@ -500,7 +513,7 @@ const MENU: MenuNode[] = [
       { id: 'stock-statement', label: 'Company Stock Statement', canSee: (p) => p.inventory?.view !== false },
       { id: 'batch-expiry', label: 'Batch & Expiry', canSee: (p) => p.inventory?.view !== false },
       { id: 'fifo-batch-control', label: 'Batch-Wise FIFO Queue', badge: 'FIFO', canSee: (p) => p.inventory?.view !== false },
-      { id: 'item-offers', label: 'Trade Deals & Offers', badge: 'Deals', canSee: (p) => p.items?.view !== false },
+      { id: 'item-offers', label: 'Trade Deals & Gift Items', badge: 'Gifts', canSee: (p) => p.items?.view !== false },
       { id: 'item-claims', label: 'Item Claims', canSee: (p) => p.items?.view !== false },
       { id: 'stock-adjustment', label: 'Stock Adjustment', canSee: (p) => p.inventory?.adjust !== false },
       { id: 'item-ledger', label: 'Item Ledger', canSee: (p) => p.inventory?.view !== false },
@@ -523,6 +536,7 @@ const MENU: MenuNode[] = [
       { id: 'account-groups', label: 'Account Groups' },
       { id: 'party-ledger', label: 'Party Ledger' },
       { id: 'aging-receivables', label: 'Customer Outstanding' },
+      { id: 'local-udhar-register', label: 'Local Udhar Register', badge: 'UDHAR' },
       { id: 'aging-payables', label: 'Supplier Outstanding' },
       { id: 'recovery-sheet', label: 'Customer Recovery' },
       { id: 'supplier-payments', label: 'Supplier Payments' },
@@ -586,6 +600,7 @@ const MENU: MenuNode[] = [
       { id: 'purchase-lookup', label: 'Lookup', canSee: (p) => p.purchases?.view !== false },
       { id: 'purchase-reports', label: 'Purchase Reports' },
       { id: 'purchase-supplier-report', label: 'Supplier Purchase Report' },
+      { id: 'inv-company-product-order', label: 'Company Product Order', badge: 'A4' },
     ],
   },
   {
@@ -596,6 +611,7 @@ const MENU: MenuNode[] = [
     icon: 'coins',
     children: [
       { id: 'cash-book-unified', label: 'Cash Book', badge: 'LIVE' },
+      { id: 'local-udhar-register', label: 'Local Udhar Register', badge: 'UDHAR' },
       { id: 'bank-ledger', label: 'Bank Book' },
       { id: 'financial-income', label: 'Income' },
       { id: 'expense-entry', label: 'Expenses' },
@@ -631,7 +647,8 @@ const MENU: MenuNode[] = [
       { id: 'warehouses-master', label: 'Warehouse Management' },
       { id: 'stock-valuation', label: 'Stock Valuation' },
       { id: 'expiry-alerts', label: 'Expiry Reports' },
-      { id: 'low-stock', label: 'Low Stock Reports' },
+      { id: 'low-stock', label: '45-Day Demand & Low Stock', badge: '45d' },
+      { id: 'inv-company-product-order', label: 'Company Product Order', badge: 'A4' },
       { id: 'near-expiry', label: 'Near Expiry (30/60/90d)' },
       { id: 'expired-items', label: 'Expired Items' },
       { id: 'physical-verification', label: 'Physical Verification' },

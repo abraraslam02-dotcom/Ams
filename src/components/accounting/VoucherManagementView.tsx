@@ -1043,8 +1043,8 @@ export const VoucherManagementView: React.FC<VoucherManagementViewProps> = ({
 
       {/* Print Voucher Modal */}
       {printVoucher && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
-          <div className="bg-white rounded-lg border border-slate-300 shadow-2xl w-full max-w-3xl overflow-hidden">
+        <div className="print-modal-container fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 print:static print:bg-white print:p-0 print:m-0">
+          <div className="bg-white rounded-lg border border-slate-300 shadow-2xl w-full max-w-3xl overflow-hidden print:shadow-none print:border-0 print:max-w-none">
             <div className="bg-slate-900 text-white px-4 py-2.5 flex items-center justify-between print:hidden">
               <span className="text-xs font-bold">
                 Print Preview — {printVoucher.voucher_number}
@@ -1094,7 +1094,7 @@ export const VoucherManagementView: React.FC<VoucherManagementViewProps> = ({
               </div>
             </div>
 
-            <div className="p-3 bg-slate-100 max-h-[80vh] overflow-y-auto">
+            <div className="p-3 bg-slate-100 max-h-[80vh] overflow-y-auto print:p-0 print:bg-white print:max-h-none print:overflow-visible">
               <ReportZoomWrapper label="Voucher Print Preview Zoom" paperWidthMm={215.9} paperHeightMm={355.6}>
                 <div ref={voucherSheetRef} className="p-6 space-y-4 text-xs text-slate-900 bg-white mx-auto" style={{ maxWidth: '215.9mm' }}>
               <div className="border-b-2 border-slate-900 pb-3 flex items-start justify-between">

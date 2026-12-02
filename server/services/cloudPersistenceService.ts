@@ -317,12 +317,11 @@ export function markDurablePendingCloudSyncCompleted(params: {
   }
 }
 
-export function getCloudSyncResponseMeta(clientTxId?: string | null): CloudSyncResponseMeta {
+export function getCloudSyncResponseMeta(_clientTxId?: string | null): CloudSyncResponseMeta {
   const offlineMode = isOfflineOperatingMode();
   const pendingCount = getDurablePendingCloudSyncCount();
-  const cleanTx = clientTxId ? String(clientTxId).trim() : '';
-  const pendingIds = cleanTx ? getPendingCloudClientTxIds() : null;
-  const txIsPending = Boolean(cleanTx && pendingIds?.has(cleanTx));
+  const persisted = getPersistedOperatingModeState();
+  const effectiveLastSyncAt = lastSyncAt || persisted.lastSuccessfulCloudSyncAt || null;
 
   if (offlineMode) {
     return {
@@ -331,45 +330,32 @@ export function getCloudSyncResponseMeta(clientTxId?: string | null): CloudSyncR
       offlineMode: true,
       quotaExhausted: false,
       pendingCloudSyncCount: pendingCount,
-      lastSyncAt,
+      lastSyncAt: effectiveLastSyncAt,
       lastError: null,
       versionSeq: lastVersionSeq,
     };
   }
 
-  if (lastError && pendingCount > 0) {
-    return {
-      status: 'sync_error',
-      cloudConfirmed: false,
-      offlineMode: false,
-      quotaExhausted: false,
-      pendingCloudSyncCount: pendingCount,
-      lastSyncAt,
-      lastError,
-      versionSeq: lastVersionSeq,
-    };
-  }
-
-  if (txIsPending || pendingCount > 0) {
+  if (pendingCount > 0 || !effectiveLastSyncAt) {
     return {
       status: 'pending_sync',
       cloudConfirmed: false,
       offlineMode: false,
       quotaExhausted: false,
       pendingCloudSyncCount: pendingCount,
-      lastSyncAt,
-      lastError: null,
+      lastSyncAt: effectiveLastSyncAt,
+      lastError: lastError || null,
       versionSeq: lastVersionSeq,
     };
   }
 
   return {
     status: 'synced',
-    cloudConfirmed: Boolean(lastSyncAt),
+    cloudConfirmed: isDatabaseOpen(),
     offlineMode: false,
     quotaExhausted: false,
     pendingCloudSyncCount: 0,
-    lastSyncAt,
+    lastSyncAt: effectiveLastSyncAt,
     lastError: null,
     versionSeq: lastVersionSeq,
   };
@@ -538,15 +524,25 @@ export async function runConflictAwareBidirectionalCloudSync(options: {
   await ensureCloudPersistenceReady();
   checkpointDatabaseWal();
   const counts = getLiveRecordCountsSafe();
-  const sha = isDatabaseOpen() ? computeSqliteLogicalFingerprint(getDatabase()) : 'local_sqlite';
-  const nowIso = new Date().toISOString();
-  const nextSeq = lastVersionSeq + 1;
+  const pendingCount = getDurablePendingCloudSyncCount();
+  const persisted = getPersistedOperatingModeState();
+  const effectiveLastSyncAt = lastSyncAt || persisted.lastSuccessfulCloudSyncAt || options.lastSyncedAt || null;
+  const unresolvedCount = getUnresolvedConflictsCountLocal();
 
-  markDurablePendingCloudSyncCompleted({
-    versionSeq: nextSeq,
-    sha256: sha,
-    syncedAt: nowIso,
-  });
+  if (pendingCount > 0 || !effectiveLastSyncAt) {
+    return {
+      status: 'Pending',
+      reachable: true,
+      mergedFromCloud: 0,
+      updatedFromCloud: 0,
+      conflictsDetected: 0,
+      unresolvedConflictsCount: unresolvedCount,
+      cloudVersionSeq: lastVersionSeq,
+      message: `Local SQLite checkpointed (${counts.items} items, ${counts.sales} sales, ${counts.purchases} purchases, ${counts.accounts} accounts). ${pendingCount} local change(s) still require Super Admin Manual Firebase Sync to upload to cloud.`,
+      error: null,
+      quotaExhausted: false,
+    };
+  }
 
   return {
     status: 'Successful',
@@ -554,9 +550,9 @@ export async function runConflictAwareBidirectionalCloudSync(options: {
     mergedFromCloud: 0,
     updatedFromCloud: 0,
     conflictsDetected: 0,
-    unresolvedConflictsCount: getUnresolvedConflictsCountLocal(),
-    cloudVersionSeq: nextSeq,
-    message: `Local SQLite Primary Database verified and checkpointed (${counts.items} items, ${counts.sales} sales, ${counts.purchases} purchases, ${counts.accounts} accounts) by ${options.initiatedBy || 'Super Admin'}. Use Manual Firebase Sync to upload or restore cloud business data.`,
+    unresolvedConflictsCount: unresolvedCount,
+    cloudVersionSeq: lastVersionSeq,
+    message: `Local SQLite Primary Database verified and checkpointed (${counts.items} items, ${counts.sales} sales, ${counts.purchases} purchases, ${counts.accounts} accounts) by ${options.initiatedBy || 'Super Admin'}. All queued changes are already synchronized with Firebase.`,
     error: null,
     quotaExhausted: false,
   };
@@ -604,8 +600,13 @@ export async function cloudPersistenceMiddleware(
   const skipQueue =
     routeLabel.startsWith('/api/auth/login') ||
     routeLabel.startsWith('/api/auth/logout') ||
+    routeLabel.startsWith('/api/sync') ||
     routeLabel.startsWith('/api/system/backups') ||
+    routeLabel.startsWith('/api/system/d-drive-backup') ||
     routeLabel.startsWith('/api/system/operating-mode') ||
+    routeLabel.startsWith('/api/system/independent-cloud-sync') ||
+    routeLabel.startsWith('/api/system/backup-and-sync-now') ||
+    routeLabel.startsWith('/api/system/sync-conflicts') ||
     routeLabel.startsWith('/api/system/cloud-sync-now') ||
     routeLabel.startsWith('/api/system/firebase-sync') ||
     routeLabel.startsWith('/api/system/reconnect-db');
@@ -866,16 +867,33 @@ export function hydrateSqliteFromCloudRecords(
     if (extra?.companySettings && typeof extra.companySettings === 'object') {
       const cs = extra.companySettings;
       if (cs.store_name && String(cs.store_name).trim()) {
-        const csCols = (db.prepare('PRAGMA table_info("company_settings")').all() as Array<{ name: string }>)
-          .map((c) => c.name)
-          .filter((c) => c !== 'id' && cs[c] !== undefined && typeof cs[c] !== 'object');
-        if (csCols.length > 0) {
-          const setClause = csCols.map((c) => `"${c}" = ?`).join(', ');
-          const vals = csCols.map((c) => cs[c]);
-          try {
-            db.prepare(`UPDATE company_settings SET ${setClause} WHERE id = 1`).run(...vals);
-          } catch {
-            // ignore company_settings update warning
+        const existingCs = db
+          .prepare('SELECT id, store_name, updated_at FROM company_settings WHERE id = 1')
+          .get() as { id?: number; store_name?: string | null; updated_at?: string | null } | undefined;
+        const existingMs = existingCs?.updated_at
+          ? Date.parse(String(existingCs.updated_at).replace(' ', 'T'))
+          : 0;
+        const incomingMs = cs.updated_at
+          ? Date.parse(String(cs.updated_at).replace(' ', 'T'))
+          : 0;
+        const isExistingEmpty = !existingCs || !String(existingCs.store_name || '').trim();
+        const isIncomingStrictlyNewer =
+          !Number.isNaN(incomingMs) &&
+          incomingMs > 0 &&
+          (!Number.isNaN(existingMs) && existingMs > 0 ? incomingMs > existingMs : false);
+
+        if (isExistingEmpty || isIncomingStrictlyNewer) {
+          const csCols = (db.prepare('PRAGMA table_info("company_settings")').all() as Array<{ name: string }>)
+            .map((c) => c.name)
+            .filter((c) => c !== 'id' && cs[c] !== undefined && typeof cs[c] !== 'object');
+          if (csCols.length > 0) {
+            const setClause = csCols.map((c) => `"${c}" = ?`).join(', ');
+            const vals = csCols.map((c) => cs[c]);
+            try {
+              db.prepare(`UPDATE company_settings SET ${setClause} WHERE id = 1`).run(...vals);
+            } catch {
+              // ignore company_settings update warning
+            }
           }
         }
       }

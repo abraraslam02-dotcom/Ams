@@ -23,6 +23,7 @@ import { PhysicalVerificationView } from './PhysicalVerificationView';
 import { CompanyStockStatementView } from './CompanyStockStatementView';
 import { DetailedItemStockReportView } from './DetailedItemStockReportView';
 import { VariantReportsView } from './VariantReportsView';
+import { CompanyProductOrderView } from '../reports/CompanyProductOrderView';
 
 export type InventorySubTab =
   | 'inv-overview'
@@ -34,6 +35,7 @@ export type InventorySubTab =
   | 'inv-near-expiry'
   | 'inv-expired'
   | 'inv-low-stock'
+  | 'inv-company-product-order'
   | 'inv-adjustment'
   | 'inv-transfer'
   | 'inv-ledger'
@@ -72,7 +74,8 @@ export const InventoryWorkspaceView: React.FC<InventoryWorkspaceViewProps> = ({
     { id: 'inv-expiry', label: 'Expiry Management', icon: Clock },
     { id: 'inv-near-expiry', label: 'Near Expiry Items', icon: Clock },
     { id: 'inv-expired', label: 'Expired Items', icon: ShieldAlert },
-    { id: 'inv-low-stock', label: 'Low Stock', icon: AlertTriangle },
+    { id: 'inv-low-stock', label: '45-Day Demand & Low Stock', icon: AlertTriangle },
+    { id: 'inv-company-product-order', label: 'Company Product Order', icon: FileSpreadsheet },
     { id: 'inv-adjustment', label: 'Stock Adjustment', icon: Sliders },
     { id: 'inv-transfer', label: 'Stock Transfer', icon: ArrowRightLeft },
     { id: 'inv-ledger', label: 'Item Log / Ledger', icon: Calendar },
@@ -121,6 +124,7 @@ export const InventoryWorkspaceView: React.FC<InventoryWorkspaceViewProps> = ({
         <ExpiryManagementView initialFilter="EXPIRED" />
       )}
       {activeSubTab === 'inv-low-stock' && <LowStockView />}
+      {activeSubTab === 'inv-company-product-order' && <CompanyProductOrderView />}
       {activeSubTab === 'inv-adjustment' && <StockAdjustmentView />}
       {activeSubTab === 'inv-transfer' && <StockTransferView />}
       {activeSubTab === 'inv-ledger' && <StockLedgerView />}
@@ -129,3 +133,4 @@ export const InventoryWorkspaceView: React.FC<InventoryWorkspaceViewProps> = ({
     </div>
   );
 };
+

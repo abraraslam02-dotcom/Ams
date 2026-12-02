@@ -106,6 +106,7 @@ authRouter.get('/status', (req: Request, res: Response) => {
     return res.json({
       initialized: true,
       authenticated: false,
+      offlineUsers: getOfflineAuthVaultProfiles(db),
     });
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);

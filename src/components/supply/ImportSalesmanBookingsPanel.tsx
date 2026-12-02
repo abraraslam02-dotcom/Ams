@@ -245,6 +245,16 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
         throw new Error(data.error || 'Failed to commit booking import');
       }
 
+      window.dispatchEvent(
+        new CustomEvent('ams-local-data-mutated', {
+          detail: {
+            url: '/api/enhancements/booking-imports/commit',
+            method: 'POST',
+            at: Date.now(),
+          },
+        }),
+      );
+
       setBanner({
         type: 'success',
         message: data.message || `Imported ${validBookings.length} booking(s) successfully.`,
@@ -275,6 +285,15 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Failed to approve supply review');
       }
+      window.dispatchEvent(
+        new CustomEvent('ams-local-data-mutated', {
+          detail: {
+            url: `/api/enhancements/booking-imports/supplies/${supplyId}/approve-review`,
+            method: 'PATCH',
+            at: Date.now(),
+          },
+        }),
+      );
       setBanner({
         type: 'success',
         message: `Supply ${supplyNo} reviewed and approved by Super Admin for Dispatch & Final Invoice Conversion.`,

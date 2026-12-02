@@ -1,8 +1,18 @@
 {
+  "syncStatus": "Not Run",
+  "lastSuccessfulSyncAt": null,
+  "lastSyncDirection": null,
+  "lastSyncRecordCount": 0,
+  "lastSyncBatchCount": 0,
+  "lastSyncSessionId": null,
+  "lastSyncSha256": null,
+  "lastSyncOperator": null,
+  "lastSyncError": null,
+  "syncErrors": [],
+  "syncHistory": [],
   "lastSyncAt": null,
   "lastUploadAt": null,
   "lastRestoreAt": null,
-  "lastSyncDirection": null,
   "lastSyncedTotalRecords": 0,
   "lastError": null
 }

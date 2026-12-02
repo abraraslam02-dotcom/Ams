@@ -20,6 +20,7 @@ import { PurchaseReportType } from '../../types/purchase';
 import { api } from '../../services/api';
 import { formatPKR, formatAppDate, formatDateRange, getPakistanDateISO } from '../../utils/formatters';
 import { TopPerformanceReportsView } from '../reports/TopPerformanceReportsView';
+import { CompanyProductOrderView } from '../reports/CompanyProductOrderView';
 import { PrintDocumentHeader } from '../common/PrintDocumentHeader';
 import { printReportDocument } from '../../utils/printEngine';
 import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
@@ -80,6 +81,11 @@ const REPORT_TABS: Array<{
     label: '9. Top Performance & Overall',
     subtitle: 'Top 1/2/3/5/10 & Overall Suppliers, Items, Towns, Areas + Increment/Decrement',
   },
+  {
+    id: 'company-product-order',
+    label: '10. Company Product Order Page',
+    subtitle: 'Printable A4 Company-Wise Product List (S#, Item Code, Item Name, Price, Offer, Order Qty)',
+  },
 ];
 
 export const PurchaseReportsPanel: React.FC<PurchaseReportsPanelProps> = ({
@@ -117,7 +123,7 @@ export const PurchaseReportsPanel: React.FC<PurchaseReportsPanelProps> = ({
   }, [activeReport, startDate, endDate, supplierId, itemId, filerStatus]);
 
   useEffect(() => {
-    if (activeReport === 'top-performance') return;
+    if (activeReport === 'top-performance' || activeReport === 'company-product-order') return;
     loadReport();
   }, [loadReport, activeReport]);
 
@@ -174,6 +180,8 @@ export const PurchaseReportsPanel: React.FC<PurchaseReportsPanelProps> = ({
 
       {activeReport === 'top-performance' ? (
         <TopPerformanceReportsView initialAnalysisMode="purchase" embedded />
+      ) : activeReport === 'company-product-order' ? (
+        <CompanyProductOrderView />
       ) : (
         <>
           {/* Filters & Excel Export Bar */}

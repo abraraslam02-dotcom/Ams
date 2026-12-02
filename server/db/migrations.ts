@@ -170,6 +170,9 @@ export function runMigrations(): MigrationResult {
     '038_sequential_line_discounts',
     '039_operating_mode_and_sync_conflicts',
     '040_item_name_urdu_column',
+    '041_gift_items_deals_and_inventory_demand_45_days',
+    '042_local_udhar_register',
+    '043_employee_opening_balance_and_linked_account',
   ];
 
   // CRITICAL DB PROTECTION: Before executing any pending migration on an existing database,
@@ -4909,6 +4912,237 @@ export function runMigrations(): MigrationResult {
       applyUrduTx();
     }
 
+    // Migration 41: Gift Items Management (Deals & Offers + Gift Items Ledger + Free-of-Cost Gift Stock)
+    // and Inventory Demand (45 Days) tables. Strictly additive — preserves 100% of existing data.
+    const migrationName41 = '041_gift_items_deals_and_inventory_demand_45_days';
+    const applied41 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName41);
+
+    const toCols41 = (
+      db.prepare('PRAGMA table_info(trade_offers)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (toCols41.length > 0) {
+      if (!toCols41.includes('supplier_account_id')) {
+        db.exec('ALTER TABLE trade_offers ADD COLUMN supplier_account_id INTEGER;');
+      }
+      if (!toCols41.includes('supplier_name')) {
+        db.exec("ALTER TABLE trade_offers ADD COLUMN supplier_name TEXT DEFAULT '';");
+      }
+      if (!toCols41.includes('deal_conditions')) {
+        db.exec("ALTER TABLE trade_offers ADD COLUMN deal_conditions TEXT DEFAULT '';");
+      }
+      if (!toCols41.includes('gift_items_json')) {
+        db.exec("ALTER TABLE trade_offers ADD COLUMN gift_items_json TEXT DEFAULT '[]';");
+      }
+      if (!toCols41.includes('scheme_scope')) {
+        db.exec("ALTER TABLE trade_offers ADD COLUMN scheme_scope TEXT DEFAULT 'Sales & Purchase';");
+      }
+      if (!toCols41.includes('client_tx_id')) {
+        db.exec('ALTER TABLE trade_offers ADD COLUMN client_tx_id TEXT;');
+      }
+    }
+
+    const invCols41 = (
+      db.prepare('PRAGMA table_info(inventory)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (invCols41.length > 0) {
+      if (!invCols41.includes('is_gift_stock')) {
+        db.exec('ALTER TABLE inventory ADD COLUMN is_gift_stock INTEGER NOT NULL DEFAULT 0;');
+      }
+      if (!invCols41.includes('gift_source_purchase_id')) {
+        db.exec('ALTER TABLE inventory ADD COLUMN gift_source_purchase_id INTEGER;');
+      }
+      if (!invCols41.includes('gift_record_id')) {
+        db.exec('ALTER TABLE inventory ADD COLUMN gift_record_id INTEGER;');
+      }
+    }
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS gift_item_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        client_tx_id TEXT UNIQUE,
+        record_code TEXT NOT NULL DEFAULT '',
+        transaction_type TEXT NOT NULL DEFAULT 'RECEIVED',
+        transaction_date TEXT NOT NULL,
+        purchase_id INTEGER,
+        purchase_invoice_number TEXT NOT NULL DEFAULT '',
+        sale_id INTEGER,
+        sale_invoice_number TEXT NOT NULL DEFAULT '',
+        supplier_account_id INTEGER,
+        supplier_name TEXT NOT NULL DEFAULT '',
+        company_name TEXT NOT NULL DEFAULT '',
+        offer_id INTEGER,
+        offer_code TEXT NOT NULL DEFAULT '',
+        deal_details TEXT NOT NULL DEFAULT '',
+        main_item_id INTEGER,
+        main_item_code TEXT NOT NULL DEFAULT '',
+        main_item_name TEXT NOT NULL DEFAULT '',
+        main_purchased_qty REAL NOT NULL DEFAULT 0,
+        gift_item_id INTEGER NOT NULL,
+        gift_item_code TEXT NOT NULL DEFAULT '',
+        gift_item_name TEXT NOT NULL DEFAULT '',
+        gift_packing TEXT NOT NULL DEFAULT '1x1',
+        units_per_pack INTEGER NOT NULL DEFAULT 1,
+        received_quantity REAL NOT NULL DEFAULT 0,
+        issued_quantity REAL NOT NULL DEFAULT 0,
+        gift_unit_cost REAL NOT NULL DEFAULT 0,
+        total_gift_cost REAL NOT NULL DEFAULT 0,
+        batch_number TEXT NOT NULL DEFAULT '',
+        expiry_date TEXT NOT NULL DEFAULT '2028-12-31',
+        inventory_batch_id INTEGER,
+        remarks TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'Active',
+        created_by TEXT NOT NULL DEFAULT 'Super Admin',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_gift_item_records_gift_item ON gift_item_records(gift_item_id, transaction_date);
+      CREATE INDEX IF NOT EXISTS idx_gift_item_records_purchase ON gift_item_records(purchase_id);
+      CREATE INDEX IF NOT EXISTS idx_gift_item_records_supplier ON gift_item_records(supplier_account_id);
+
+      CREATE TABLE IF NOT EXISTS inventory_demands (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        client_tx_id TEXT UNIQUE,
+        demand_number TEXT NOT NULL UNIQUE,
+        demand_date TEXT NOT NULL,
+        history_days INTEGER NOT NULL DEFAULT 45,
+        supplier_account_id INTEGER,
+        supplier_name TEXT NOT NULL DEFAULT 'All Suppliers',
+        company_name TEXT NOT NULL DEFAULT 'All Companies',
+        category TEXT NOT NULL DEFAULT 'All Categories',
+        status TEXT NOT NULL DEFAULT 'Pending',
+        approved_by TEXT,
+        approved_at TEXT,
+        total_items INTEGER NOT NULL DEFAULT 0,
+        total_suggested_qty REAL NOT NULL DEFAULT 0,
+        total_final_demand_qty REAL NOT NULL DEFAULT 0,
+        estimated_total_cost REAL NOT NULL DEFAULT 0,
+        notes TEXT NOT NULL DEFAULT '',
+        items_json TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT NOT NULL DEFAULT 'Super Admin',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_inventory_demands_date ON inventory_demands(demand_date, id);
+      CREATE INDEX IF NOT EXISTS idx_inventory_demands_status ON inventory_demands(status);
+    `);
+
+    if (!applied41) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName41,
+        41
+      );
+    }
+
+    // =========================================================================
+    // MIGRATION 42: SIMPLE LOCAL UDHAR REGISTER (PERSONS & TRANSACTIONS)
+    // =========================================================================
+    const migrationName42 = '042_local_udhar_register';
+    const applied42 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName42);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS local_udhar_persons (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        client_tx_id TEXT UNIQUE,
+        person_name TEXT NOT NULL,
+        mobile_number TEXT NOT NULL DEFAULT '',
+        total_udhar REAL NOT NULL DEFAULT 0,
+        total_received REAL NOT NULL DEFAULT 0,
+        current_balance REAL NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'Active',
+        created_by TEXT NOT NULL DEFAULT 'Super Admin',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_local_udhar_persons_name ON local_udhar_persons(person_name);
+      CREATE INDEX IF NOT EXISTS idx_local_udhar_persons_balance ON local_udhar_persons(current_balance);
+
+      CREATE TABLE IF NOT EXISTS local_udhar_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        client_tx_id TEXT UNIQUE,
+        person_id INTEGER NOT NULL,
+        person_name TEXT NOT NULL DEFAULT '',
+        entry_type TEXT NOT NULL CHECK(entry_type IN ('UDHAR', 'RECEIVE')),
+        entry_date TEXT NOT NULL,
+        entry_datetime TEXT NOT NULL,
+        udhar_amount REAL NOT NULL DEFAULT 0,
+        received_amount REAL NOT NULL DEFAULT 0,
+        payment_mode TEXT NOT NULL DEFAULT '',
+        cash_bank_account_id INTEGER,
+        cash_bank_account_name TEXT NOT NULL DEFAULT '',
+        cash_book_voucher_id INTEGER,
+        cash_book_voucher_number TEXT NOT NULL DEFAULT '',
+        remarks TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT 'Super Admin',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (person_id) REFERENCES local_udhar_persons(id) ON DELETE RESTRICT
+      );
+      CREATE INDEX IF NOT EXISTS idx_local_udhar_tx_person ON local_udhar_transactions(person_id, entry_datetime, id);
+      CREATE INDEX IF NOT EXISTS idx_local_udhar_tx_voucher ON local_udhar_transactions(cash_book_voucher_id);
+    `);
+
+    // Ensure dedicated System Control Account for Local Udhar Cashbook Receipts exists (separate from Customer Master)
+    const existingUdharControlAcc = db
+      .prepare("SELECT id FROM accounts WHERE account_code = '1155' OR account_name = 'Local Udhar Register' LIMIT 1")
+      .get() as { id: number } | undefined;
+    if (!existingUdharControlAcc) {
+      db.prepare(`
+        INSERT OR IGNORE INTO accounts (
+          account_code, account_name, account_group, account_type, financial_category,
+          opening_balance, opening_balance_type, current_balance, current_balance_type,
+          is_system_account, status, notes
+        ) VALUES (
+          '1155', 'Local Udhar Register', 'Current Asset', 'Asset', 'Asset',
+          0.0, 'Debit', 0.0, 'Debit',
+          1, 'Active', 'System control account for Local Udhar Register Cashbook receipts (separate from formal Customer Master accounts)'
+        )
+      `).run();
+    }
+
+    if (!applied42) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName42,
+        42
+      );
+    }
+
+    // =========================================================================
+    // MIGRATION 43: EMPLOYEE OPENING BALANCE & LINKED GL ACCOUNT
+    // =========================================================================
+    const migrationName43 = '043_employee_opening_balance_and_linked_account';
+    const applied43 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName43);
+
+    const empCols = (db.prepare('PRAGMA table_info(employees)').all() as Array<{ name: string }>).map((c) => c.name);
+    if (!empCols.includes('opening_balance')) {
+      db.exec('ALTER TABLE employees ADD COLUMN opening_balance REAL NOT NULL DEFAULT 0.0;');
+    }
+    if (!empCols.includes('opening_balance_type')) {
+      db.exec("ALTER TABLE employees ADD COLUMN opening_balance_type TEXT NOT NULL DEFAULT 'Credit';");
+    }
+    if (!empCols.includes('linked_account_id')) {
+      db.exec('ALTER TABLE employees ADD COLUMN linked_account_id INTEGER DEFAULT NULL;');
+    }
+    if (!empCols.includes('linked_account_code')) {
+      db.exec("ALTER TABLE employees ADD COLUMN linked_account_code TEXT DEFAULT '';");
+    }
+    if (!empCols.includes('linked_account_name')) {
+      db.exec("ALTER TABLE employees ADD COLUMN linked_account_name TEXT DEFAULT '';");
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS idx_employees_linked_account ON employees(linked_account_id);');
+
+    if (!applied43) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName43,
+        43
+      );
+    }
+
     const tables = db
       .prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC"
@@ -4922,7 +5156,7 @@ export function runMigrations(): MigrationResult {
 
     return {
       success: true,
-      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}`,
+      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}`,
       tablesVerified: tables.length,
       newlyAppliedCount,
       preMigrationBackupPath,

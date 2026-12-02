@@ -140,36 +140,13 @@ async function checkForPublishedUpdate(): Promise<boolean> {
       !data.assets.includes(currentAsset!);
 
     if (buildIdMismatch || assetMismatch) {
-      await clearAllBrowserCaches();
-
-      // Check if a normal reload already ran for this build yet an old SW still served stale HTML
-      let alreadyTriedReloadForBuild = false;
-      let alreadyNukedForBuild = false;
-      try {
-        alreadyTriedReloadForBuild =
-          Boolean(remoteBuildId) && sessionStorage.getItem(RELOAD_BUILD_GUARD_KEY) === remoteBuildId;
-        alreadyNukedForBuild =
-          Boolean(remoteBuildId) && sessionStorage.getItem(RELOAD_NUKED_GUARD_KEY) === remoteBuildId;
-      } catch {
-        // ignore
+      // Warm new assets before reloading; never nuke existing caches so offline capability is never lost
+      if (Array.isArray(data?.assets) && data.assets.length > 0 && navigator.serviceWorker?.controller) {
+        navigator.serviceWorker.controller.postMessage({
+          type: 'WARM_URLS',
+          urls: ['/', '/index.html', ...data.assets],
+        });
       }
-
-      if (alreadyTriedReloadForBuild && !alreadyNukedForBuild && 'serviceWorker' in navigator) {
-        try {
-          if (remoteBuildId) {
-            sessionStorage.setItem(RELOAD_NUKED_GUARD_KEY, remoteBuildId);
-          }
-          const regs = await navigator.serviceWorker.getRegistrations();
-          await Promise.allSettled(regs.map((r) => r.unregister()));
-          await clearAllBrowserCaches();
-        } catch {
-          // ignore
-        }
-        reloadingForUpdate = true;
-        window.location.reload();
-        return true;
-      }
-
       await waitForServiceWorkerActivation(swRegistrationRef);
       return triggerControlledReloadOnce(remoteBuildId || undefined);
     }
@@ -179,6 +156,25 @@ async function checkForPublishedUpdate(): Promise<boolean> {
   return false;
 }
 
+async function preloadEssentialLazyModules(): Promise<void> {
+  if (typeof window === 'undefined' || !navigator.onLine) return;
+  try {
+    await Promise.allSettled([
+      import('./components/views/DashboardView'),
+      import('./components/views/DashboardCharts'),
+      import('./components/sales/SalesInvoiceDatasheet'),
+      import('./components/purchases/PurchasesWorkspaceView'),
+      import('./components/items/ItemsMasterView'),
+      import('./components/accounts/AccountsMasterView'),
+      import('./components/inventory/InventoryWorkspaceView'),
+      import('./components/accounting/CashBookModuleView'),
+      import('./components/accounting/LedgersWorkspaceView'),
+    ]);
+  } catch {
+    // Ignore preload errors
+  }
+}
+
 async function warmOfflineAppShellCache() {
   if (typeof window === 'undefined' || !('caches' in window) || !navigator.onLine) return;
   try {
@@ -186,7 +182,9 @@ async function warmOfflineAppShellCache() {
       await navigator.serviceWorker.ready.catch(() => {});
     }
     const cacheNames = await window.caches.keys();
-    const activeCacheName = cacheNames.find((name) => name.startsWith('ams-runtime-v'));
+    const activeCacheName =
+      cacheNames.find((name) => name.startsWith('ams-runtime-v17')) ||
+      cacheNames.find((name) => name.startsWith('ams-runtime-v'));
     if (!activeCacheName) return;
     const cache = await window.caches.open(activeCacheName);
     const urlsToWarm = new Set<string>([
@@ -214,11 +212,51 @@ async function warmOfflineAppShellCache() {
       }
     });
 
+    // Also include all loaded same-origin scripts, modules, stylesheets, and fonts from Performance Resource Timing
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      const resources = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
+      for (const entry of resources) {
+        if (!entry?.name) continue;
+        try {
+          const u = new URL(entry.name, window.location.origin);
+          if (
+            u.origin === window.location.origin &&
+            !u.pathname.startsWith('/api/') &&
+            !u.pathname.startsWith('/__') &&
+            u.pathname !== '/version.json' &&
+            u.pathname !== '/sw.js'
+          ) {
+            urlsToWarm.add(u.pathname + u.search);
+          }
+        } catch {
+          // ignore invalid url
+        }
+      }
+    }
+
+    const warmList = Array.from(urlsToWarm);
+    if (navigator.serviceWorker?.controller) {
+      navigator.serviceWorker.controller.postMessage({
+        type: 'WARM_URLS',
+        urls: warmList,
+      });
+    }
+
     await Promise.allSettled(
-      Array.from(urlsToWarm).map(async (url) => {
-        const res = await fetch(url, { cache: 'no-store' });
+      warmList.map(async (url) => {
+        const existing = await cache.match(url);
+        if (existing) return;
+        const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
         if (res && res.ok && !res.redirected && !String(res.url || '').includes('__cookie_check')) {
           await cache.put(url, res.clone());
+          try {
+            const parsed = new URL(url, window.location.origin);
+            if (parsed.search) {
+              await cache.put(parsed.pathname, res.clone());
+            }
+          } catch {
+            // ignore
+          }
         }
       })
     );
@@ -229,20 +267,6 @@ async function warmOfflineAppShellCache() {
 
 if (typeof window !== 'undefined') {
   if ('serviceWorker' in navigator) {
-    const hadController = Boolean(navigator.serviceWorker.controller);
-
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hadController) {
-        triggerControlledReloadOnce(latestRemoteBuildId || undefined);
-      }
-    });
-
-    navigator.serviceWorker.addEventListener('message', (event) => {
-      if (event.data?.type === 'AMS_SW_ACTIVATED' && hadController) {
-        triggerControlledReloadOnce(latestRemoteBuildId || undefined);
-      }
-    });
-
     swRegisterPromise = navigator.serviceWorker
       .register('/sw.js', { scope: '/', updateViaCache: 'none' })
       .then((reg) => {
@@ -271,6 +295,8 @@ if (typeof window !== 'undefined') {
     void (async () => {
       const triggeredUpdate = await checkForPublishedUpdate();
       if (!triggeredUpdate) {
+        await warmOfflineAppShellCache();
+        await preloadEssentialLazyModules();
         await warmOfflineAppShellCache();
       }
     })();

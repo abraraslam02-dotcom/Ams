@@ -615,6 +615,7 @@ inventoryRouter.get('/datasheet', (req: Request, res: Response) => {
         inv.rack_shelf,
         i.minimum_stock as min_stock_level,
         i.minimum_stock as reorder_level,
+        COALESCE(inv.is_gift_stock, 0) as is_gift_stock,
         inv.status,
         inv.updated_at
       FROM inventory inv
@@ -727,6 +728,8 @@ inventoryRouter.get('/current-stock', (req: Request, res: Response) => {
         i.rack_number,
         COUNT(inv.id) as batch_count,
         COALESCE(SUM(inv.current_pack_qty), 0.0) as total_packs,
+        COALESCE(SUM(CASE WHEN COALESCE(inv.is_gift_stock, 0) = 1 THEN inv.current_pack_qty ELSE 0 END), 0.0) as gift_stock_packs,
+        COALESCE(SUM(CASE WHEN COALESCE(inv.is_gift_stock, 0) = 0 THEN inv.current_pack_qty ELSE 0 END), 0.0) as normal_stock_packs,
         COALESCE(SUM(inv.current_loose_qty), 0.0) as total_loose,
         COALESCE(SUM(inv.total_stock_units), 0.0) as total_units,
         COALESCE(SUM(inv.current_pack_qty * inv.pack_cost), 0.0) as total_stock_value,
@@ -761,6 +764,8 @@ inventoryRouter.get('/current-stock', (req: Request, res: Response) => {
         min_stock_level: minStock,
         reorder_level: minStock,
         total_packs: totalPacks,
+        gift_stock_packs: round2(r.gift_stock_packs),
+        normal_stock_packs: round2(r.normal_stock_packs),
         total_loose: round2(r.total_loose),
         total_units: totalUnits,
         weighted_avg_purchase_rate: weightedAvgCost,
@@ -4512,3 +4517,581 @@ inventoryRouter.get('/variant-reports/demand-alerts', (req: Request, res: Respon
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
   }
 });
+
+// ============================================================================
+// 12. INVENTORY DEMAND – 45 DAYS (REPLENISHMENT & DEMAND HISTORY)
+// ============================================================================
+
+/**
+ * GET /api/inventory/demand-45-days
+ * Calculates 45-Day Demand and Suggested Purchase Quantity for active items:
+ *   45-Day Demand = Average Daily Sales * 45
+ *   Suggested Purchase Quantity = 45-Day Demand + Safety Stock - Available Stock - Incoming Stock
+ * Incoming Stock counts ONLY pending/held/draft purchase orders (excludes completed and cancelled).
+ */
+inventoryRouter.get('/demand-45-days', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const historyDays = Math.min(365, Math.max(1, Number(req.query.history_days || req.query.days || 45)));
+    const search = String(req.query.search || req.query.q || '').trim();
+    const company = String(req.query.company || '').trim();
+    const category = String(req.query.category || '').trim();
+    const supplierIdParam = req.query.supplier_id ? Number(req.query.supplier_id) : 0;
+    const supplierNameParam = String(req.query.supplier || '').trim();
+    const itemIdsParam = String(req.query.item_ids || '').trim();
+
+    const cutoffDate = new Date();
+    cutoffDate.setDate(cutoffDate.getDate() - historyDays);
+    const cutoffStr = cutoffDate.toISOString().slice(0, 10);
+
+    const conditions: string[] = ["LOWER(COALESCE(i.status, 'Active')) = 'active'"];
+    const params: unknown[] = [];
+
+    if (search) {
+      const term = `%${search}%`;
+      conditions.push('(i.item_code LIKE ? OR i.item_name LIKE ? OR i.company_name LIKE ? OR i.generic_name LIKE ?)');
+      params.push(term, term, term, term);
+    }
+    if (company && company.toUpperCase() !== 'ALL') {
+      conditions.push('i.company_name = ?');
+      params.push(company);
+    }
+    if (category && category.toUpperCase() !== 'ALL') {
+      conditions.push('i.category = ?');
+      params.push(category);
+    }
+    if (itemIdsParam) {
+      const parsedIds = itemIdsParam
+        .split(',')
+        .map((x) => Number(x.trim()))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      if (parsedIds.length > 0) {
+        conditions.push(`i.id IN (${parsedIds.map(() => '?').join(',')})`);
+        params.push(...parsedIds);
+      }
+    }
+
+    // Build supplier map from accounts
+    const supplierAccounts = db
+      .prepare(`
+        SELECT id, account_code, account_name
+        FROM accounts
+        WHERE account_group IN ('Supplier', 'Customer & Supplier')
+          AND is_system_account = 0
+        ORDER BY account_name ASC
+      `)
+      .all() as Array<{ id: number; account_code: string; account_name: string }>;
+
+    const sql = `
+      SELECT
+        i.id as item_id,
+        i.item_code,
+        i.item_name,
+        COALESCE(i.generic_name, '') as generic_name,
+        i.company_name,
+        i.category,
+        i.packing,
+        i.purchase_price,
+        i.trade_price,
+        i.retail_price,
+        i.minimum_stock,
+        i.opening_stock,
+        (SELECT COUNT(*) FROM inventory inv WHERE inv.item_id = i.id) as inv_batch_count,
+        COALESCE((
+          SELECT SUM(inv.current_pack_qty)
+          FROM inventory inv
+          WHERE inv.item_id = i.id
+        ), 0.0) as current_inv_packs,
+        COALESCE((
+          SELECT SUM(CASE WHEN COALESCE(inv.is_gift_stock, 0) = 1 THEN inv.current_pack_qty ELSE 0 END)
+          FROM inventory inv
+          WHERE inv.item_id = i.id
+        ), 0.0) as gift_stock_packs,
+        COALESCE((
+          SELECT SUM(
+            COALESCE(si.quantity, 0) +
+            (CASE WHEN COALESCE(i.units_per_pack, 1) > 0 THEN COALESCE(si.loose_quantity, 0) / CAST(COALESCE(NULLIF(i.units_per_pack, 0), 1) AS REAL) ELSE 0 END)
+          )
+          FROM sale_items si
+          INNER JOIN sales s ON s.id = si.sale_id
+          WHERE si.item_id = i.id
+            AND LOWER(TRIM(COALESCE(s.status, 'completed'))) IN ('completed', 'posted')
+            AND DATE(s.invoice_date) >= DATE(?)
+        ), 0.0) as sold_packs_period,
+        COALESCE((
+          SELECT SUM(
+            COALESCE(pi.quantity, 0) + COALESCE(pi.bonus_quantity, 0) +
+            (CASE WHEN COALESCE(pi.units_per_pack, 1) > 0 THEN COALESCE(pi.loose_quantity, 0) / CAST(COALESCE(NULLIF(pi.units_per_pack, 0), 1) AS REAL) ELSE 0 END)
+          )
+          FROM purchase_items pi
+          INNER JOIN purchases p ON p.id = pi.purchase_id
+          WHERE pi.item_id = i.id
+            AND LOWER(TRIM(COALESCE(p.status, ''))) IN ('draft', 'held', 'on_hold', 'on hold', 'hold', 'pending')
+            AND LOWER(TRIM(COALESCE(p.status, ''))) NOT IN ('completed', 'posted', 'cancelled')
+        ), 0.0) as incoming_stock_packs,
+        (
+          SELECT p.supplier_account_id
+          FROM purchase_items pi
+          INNER JOIN purchases p ON p.id = pi.purchase_id
+          WHERE pi.item_id = i.id
+            AND p.supplier_account_id IS NOT NULL
+            AND LOWER(TRIM(COALESCE(p.status, ''))) != 'cancelled'
+          ORDER BY p.id DESC
+          LIMIT 1
+        ) as last_purchase_supplier_id,
+        (
+          SELECT a.account_name
+          FROM purchase_items pi
+          INNER JOIN purchases p ON p.id = pi.purchase_id
+          INNER JOIN accounts a ON a.id = p.supplier_account_id
+          WHERE pi.item_id = i.id
+            AND LOWER(TRIM(COALESCE(p.status, ''))) != 'cancelled'
+          ORDER BY p.id DESC
+          LIMIT 1
+        ) as last_purchase_supplier_name,
+        (
+          SELECT inv.last_supplier_id
+          FROM inventory inv
+          WHERE inv.item_id = i.id AND inv.last_supplier_id IS NOT NULL
+          ORDER BY inv.id DESC
+          LIMIT 1
+        ) as last_inv_supplier_id,
+        (
+          SELECT inv.supplier_name
+          FROM inventory inv
+          WHERE inv.item_id = i.id AND COALESCE(TRIM(inv.supplier_name), '') != ''
+          ORDER BY inv.id DESC
+          LIMIT 1
+        ) as last_inv_supplier_name
+      FROM items i
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY i.item_name ASC
+    `;
+
+    const rawRows = db.prepare(sql).all(cutoffStr, ...params) as Array<Record<string, any>>;
+
+    let demandRows = rawRows.map((r) => {
+      const hasBatches = Number(r.inv_batch_count || 0) > 0;
+      const availableStock = hasBatches ? round2(r.current_inv_packs) : round2(r.opening_stock);
+      const soldPacks = round2(r.sold_packs_period);
+      const avgDailySales = round2(soldPacks / historyDays);
+      const demand45Days = round2(avgDailySales * 45);
+      const safetyStock = round2(Number(r.minimum_stock || 0));
+      const incomingStock = round2(Math.max(0, Number(r.incoming_stock_packs || 0)));
+
+      // Exact required formula:
+      // Suggested Purchase Quantity = 45-Day Demand + Safety Stock - Available Stock - Incoming Stock
+      const rawSuggested = round2(demand45Days + safetyStock - availableStock - incomingStock);
+      const suggestedPurchaseQty = Math.max(0, rawSuggested);
+
+      // Resolve supplier
+      let resolvedSupplierId: number | null =
+        r.last_purchase_supplier_id
+          ? Number(r.last_purchase_supplier_id)
+          : r.last_inv_supplier_id
+          ? Number(r.last_inv_supplier_id)
+          : null;
+      let resolvedSupplierName = String(
+        r.last_purchase_supplier_name || r.last_inv_supplier_name || ''
+      ).trim();
+
+      if (!resolvedSupplierName && r.company_name) {
+        const compLower = String(r.company_name).toLowerCase();
+        const matchSup = supplierAccounts.find((sa) =>
+          sa.account_name.toLowerCase().includes(compLower) ||
+          compLower.includes(sa.account_name.toLowerCase())
+        );
+        if (matchSup) {
+          resolvedSupplierId = matchSup.id;
+          resolvedSupplierName = matchSup.account_name;
+        }
+      }
+      if (!resolvedSupplierName) {
+        resolvedSupplierName = String(r.company_name || 'General Supplier');
+      }
+
+      const purchasePrice = round2(Number(r.purchase_price || r.trade_price || 0));
+
+      return {
+        item_id: Number(r.item_id),
+        item_code: String(r.item_code || ''),
+        item_name: String(r.item_name || ''),
+        company_name: String(r.company_name || ''),
+        category: String(r.category || ''),
+        packing: String(r.packing || '1x1'),
+        purchase_price: purchasePrice,
+        current_stock: availableStock,
+        gift_stock_packs: round2(r.gift_stock_packs || 0),
+        sold_packs_period: soldPacks,
+        average_daily_sales: avgDailySales,
+        demand_45_days: demand45Days,
+        safety_stock: safetyStock,
+        incoming_stock: incomingStock,
+        suggested_purchase_qty: suggestedPurchaseQty,
+        final_demand_qty: suggestedPurchaseQty,
+        supplier_account_id: resolvedSupplierId,
+        supplier_name: resolvedSupplierName,
+        estimated_cost: round2(suggestedPurchaseQty * purchasePrice),
+      };
+    });
+
+    if (supplierIdParam > 0) {
+      const targetSup = supplierAccounts.find((s) => s.id === supplierIdParam);
+      demandRows = demandRows.filter(
+        (row) =>
+          row.supplier_account_id === supplierIdParam ||
+          (targetSup &&
+            row.supplier_name.toLowerCase() === targetSup.account_name.toLowerCase())
+      );
+    } else if (supplierNameParam && supplierNameParam.toUpperCase() !== 'ALL') {
+      const sLower = supplierNameParam.toLowerCase();
+      demandRows = demandRows.filter((row) => row.supplier_name.toLowerCase().includes(sLower));
+    }
+
+    const numberedRows = demandRows.map((row, idx) => ({
+      s_no: idx + 1,
+      ...row,
+    }));
+
+    const countRow = db.prepare('SELECT COUNT(*) as cnt FROM inventory_demands').get() as { cnt: number };
+    const nextReferenceNumber = `DMD-${new Date().getFullYear()}-${String((countRow?.cnt || 0) + 1).padStart(4, '0')}`;
+
+    return res.json({
+      success: true,
+      history_days: historyDays,
+      cutoff_date: cutoffStr,
+      next_demand_number: nextReferenceNumber,
+      count: numberedRows.length,
+      data: numberedRows,
+      suppliers: supplierAccounts,
+      summary: {
+        total_items: numberedRows.length,
+        items_needing_replenishment: numberedRows.filter((r) => r.suggested_purchase_qty > 0).length,
+        total_current_stock: round2(numberedRows.reduce((s, r) => s + r.current_stock, 0)),
+        total_45_day_demand: round2(numberedRows.reduce((s, r) => s + r.demand_45_days, 0)),
+        total_incoming_stock: round2(numberedRows.reduce((s, r) => s + r.incoming_stock, 0)),
+        total_suggested_qty: round2(numberedRows.reduce((s, r) => s + r.suggested_purchase_qty, 0)),
+        total_estimated_cost: round2(numberedRows.reduce((s, r) => s + r.estimated_cost, 0)),
+      },
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+/**
+ * GET /api/inventory/demands
+ * List saved 45-Day Inventory Demand records (complete demand history)
+ */
+inventoryRouter.get('/demands', (_req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const rows = db
+      .prepare('SELECT * FROM inventory_demands ORDER BY id DESC')
+      .all() as Array<Record<string, any>>;
+
+    const demands = rows.map((r) => {
+      let items: Array<Record<string, any>> = [];
+      try {
+        items = JSON.parse(String(r.items_json || '[]'));
+      } catch {
+        items = [];
+      }
+      return {
+        ...r,
+        items,
+      };
+    });
+
+    return res.json({
+      success: true,
+      count: demands.length,
+      demands,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+/**
+ * POST /api/inventory/demands
+ * Save a 45-Day Inventory Demand record with date and reference number (strictly generates demand only; never modifies stock or creates purchase invoices)
+ */
+inventoryRouter.post('/demands', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const body = req.body || {};
+    const currentUser = req.user?.username || 'Super Admin';
+
+    const clientTxId = body.client_tx_id ? String(body.client_tx_id).trim() : null;
+    if (clientTxId) {
+      const existingByTx = db
+        .prepare('SELECT * FROM inventory_demands WHERE client_tx_id = ?')
+        .get(clientTxId) as Record<string, any> | undefined;
+      if (existingByTx) {
+        let items: unknown[] = [];
+        try {
+          items = JSON.parse(String(existingByTx.items_json || '[]'));
+        } catch {
+          items = [];
+        }
+        return res.json({
+          success: true,
+          idempotent: true,
+          demand: { ...existingByTx, items },
+          message: `Inventory Demand ${existingByTx.demand_number} already saved.`,
+        });
+      }
+    }
+
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'At least one item is required to save an Inventory Demand record.',
+      });
+    }
+
+    const countRow = db.prepare('SELECT COUNT(*) as cnt FROM inventory_demands').get() as { cnt: number };
+    let demandNumber =
+      String(body.demand_number || '').trim() ||
+      `DMD-${new Date().getFullYear()}-${String((countRow?.cnt || 0) + 1).padStart(4, '0')}`;
+
+    // If demand_number already exists, auto-increment sequence
+    let seq = (countRow?.cnt || 0) + 1;
+    while (
+      db
+        .prepare('SELECT id FROM inventory_demands WHERE UPPER(TRIM(demand_number)) = UPPER(TRIM(?))')
+        .get(demandNumber)
+    ) {
+      seq++;
+      demandNumber = `DMD-${new Date().getFullYear()}-${String(seq).padStart(4, '0')}`;
+    }
+
+    const demandDate = String(body.demand_date || getPakistanDateISO()).slice(0, 10);
+    const historyDays = Number(body.history_days || 45);
+    const supplierId = body.supplier_account_id ? Number(body.supplier_account_id) : null;
+    const supplierName = String(body.supplier_name || 'All Suppliers').trim();
+    const companyName = String(body.company_name || 'All Companies').trim();
+    const category = String(body.category || 'All Categories').trim();
+    const status = String(body.status || 'Pending') === 'Approved' ? 'Approved' : 'Pending';
+    const approvedBy = status === 'Approved' ? currentUser : null;
+    const approvedAt = status === 'Approved' ? new Date().toISOString() : null;
+
+    const totalSuggested = round2(
+      rawItems.reduce((s: number, it: any) => s + Number(it.suggested_purchase_qty || 0), 0)
+    );
+    const totalFinal = round2(
+      rawItems.reduce((s: number, it: any) => s + Number(it.final_demand_qty ?? it.suggested_purchase_qty ?? 0), 0)
+    );
+    const estimatedTotalCost = round2(
+      rawItems.reduce(
+        (s: number, it: any) =>
+          s + Number(it.final_demand_qty ?? it.suggested_purchase_qty ?? 0) * Number(it.purchase_price || 0),
+        0
+      )
+    );
+
+    const ins = db
+      .prepare(`
+        INSERT INTO inventory_demands (
+          client_tx_id, demand_number, demand_date, history_days,
+          supplier_account_id, supplier_name, company_name, category,
+          status, approved_by, approved_at,
+          total_items, total_suggested_qty, total_final_demand_qty, estimated_total_cost,
+          notes, items_json, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        clientTxId,
+        demandNumber,
+        demandDate,
+        historyDays,
+        supplierId,
+        supplierName,
+        companyName,
+        category,
+        status,
+        approvedBy,
+        approvedAt,
+        rawItems.length,
+        totalSuggested,
+        totalFinal,
+        estimatedTotalCost,
+        String(body.notes || ''),
+        JSON.stringify(rawItems),
+        currentUser
+      );
+
+    const created = db
+      .prepare('SELECT * FROM inventory_demands WHERE id = ?')
+      .get(ins.lastInsertRowid) as Record<string, any>;
+
+    return res.json({
+      success: true,
+      demand: { ...created, items: rawItems },
+      message: `45-Day Inventory Demand ${demandNumber} saved successfully (${rawItems.length} item(s)).`,
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+/**
+ * PUT /api/inventory/demands/:id
+ * Update an existing 45-Day Inventory Demand record
+ */
+inventoryRouter.put('/demands/:id', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    const body = req.body || {};
+
+    const existing = db
+      .prepare('SELECT * FROM inventory_demands WHERE id = ?')
+      .get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Inventory Demand record not found.' });
+    }
+
+    const rawItems = Array.isArray(body.items)
+      ? body.items
+      : JSON.parse(String(existing.items_json || '[]'));
+
+    const totalSuggested = round2(
+      rawItems.reduce((s: number, it: any) => s + Number(it.suggested_purchase_qty || 0), 0)
+    );
+    const totalFinal = round2(
+      rawItems.reduce((s: number, it: any) => s + Number(it.final_demand_qty ?? it.suggested_purchase_qty ?? 0), 0)
+    );
+    const estimatedTotalCost = round2(
+      rawItems.reduce(
+        (s: number, it: any) =>
+          s + Number(it.final_demand_qty ?? it.suggested_purchase_qty ?? 0) * Number(it.purchase_price || 0),
+        0
+      )
+    );
+
+    db.prepare(`
+      UPDATE inventory_demands
+      SET demand_date = ?,
+          supplier_account_id = ?,
+          supplier_name = ?,
+          company_name = ?,
+          category = ?,
+          status = ?,
+          total_items = ?,
+          total_suggested_qty = ?,
+          total_final_demand_qty = ?,
+          estimated_total_cost = ?,
+          notes = ?,
+          items_json = ?,
+          updated_at = datetime('now')
+      WHERE id = ?
+    `).run(
+      String(body.demand_date || existing.demand_date).slice(0, 10),
+      body.supplier_account_id !== undefined ? body.supplier_account_id : existing.supplier_account_id,
+      String(body.supplier_name ?? existing.supplier_name),
+      String(body.company_name ?? existing.company_name),
+      String(body.category ?? existing.category),
+      String(body.status || existing.status),
+      rawItems.length,
+      totalSuggested,
+      totalFinal,
+      estimatedTotalCost,
+      String(body.notes ?? existing.notes ?? ''),
+      JSON.stringify(rawItems),
+      id
+    );
+
+    const updated = db.prepare('SELECT * FROM inventory_demands WHERE id = ?').get(id) as Record<string, any>;
+    return res.json({
+      success: true,
+      demand: { ...updated, items: rawItems },
+      message: `Inventory Demand ${updated.demand_number} updated.`,
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+/**
+ * PATCH /api/inventory/demands/:id/approve
+ * Approve a 45-Day Inventory Demand record (strictly marks demand Approved without creating purchase invoices or changing stock)
+ */
+inventoryRouter.patch('/demands/:id/approve', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    const currentUser = req.user?.username || 'Super Admin';
+    const existing = db
+      .prepare('SELECT * FROM inventory_demands WHERE id = ?')
+      .get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Inventory Demand record not found.' });
+    }
+
+    const nextStatus = String(req.body?.status || 'Approved');
+    db.prepare(`
+      UPDATE inventory_demands
+      SET status = ?,
+          approved_by = ?,
+          approved_at = datetime('now'),
+          updated_at = datetime('now')
+      WHERE id = ?
+    `).run(nextStatus, currentUser, id);
+
+    const updated = db.prepare('SELECT * FROM inventory_demands WHERE id = ?').get(id) as Record<string, any>;
+    let items: unknown[] = [];
+    try {
+      items = JSON.parse(String(updated.items_json || '[]'));
+    } catch {
+      items = [];
+    }
+
+    return res.json({
+      success: true,
+      demand: { ...updated, items },
+      message: `Inventory Demand ${updated.demand_number} marked as ${nextStatus}.`,
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+/**
+ * DELETE /api/inventory/demands/:id
+ * Delete a saved Inventory Demand record
+ */
+inventoryRouter.delete('/demands/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    db.prepare('DELETE FROM inventory_demands WHERE id = ?').run(id);
+    return res.json({
+      success: true,
+      message: 'Inventory Demand record deleted.',
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+

@@ -266,7 +266,18 @@ function parseSignedNumeric(val: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-function recalcRow(row: DatasheetRow): DatasheetRow {
+function normalizeFilerStatus(
+  raw: unknown,
+  fallback: 'Filer' | 'Non-Filer' | 'Exempt' = 'Filer'
+): 'Filer' | 'Non-Filer' | 'Exempt' {
+  const s = String(raw || '').trim();
+  if (/exempt/i.test(s)) return 'Exempt';
+  if (/^non[-\s]*filer$/i.test(s)) return 'Non-Filer';
+  if (/^filer$/i.test(s)) return 'Filer';
+  return fallback;
+}
+
+function recalcRow(row: DatasheetRow, isTaxExempt: boolean = false): DatasheetRow {
   const isSyrup = isSyrupItem(row);
   const unitsPerPack = Math.max(1, Number(row.units_per_pack || 1));
   const quantity = parseSignedNumeric(row.quantity);
@@ -310,16 +321,18 @@ function recalcRow(row: DatasheetRow): DatasheetRow {
     tax_value: row.tax_value,
     tax_percent: row.tax_percent,
   });
-  // CRITICAL TAX RULE: Tax is ALWAYS calculated on ORIGINAL gross BEFORE discounts (normal, loose, and mixed quantities)
-  const taxAmt = calculateLineTax({
-    grossAmount: gross,
-    quantity,
-    looseQuantity: isSyrup ? 0 : looseQty,
-    unitsPerPack,
-    taxType: resolvedTax.tax_type,
-    taxValue: resolvedTax.tax_value,
-    taxPercent: resolvedTax.tax_percent,
-  });
+  // CRITICAL TAX RULE: If Customer.TaxExempted = TRUE, SalesTax = 0; otherwise Tax is calculated on ORIGINAL gross BEFORE discounts
+  const taxAmt = isTaxExempt
+    ? 0
+    : calculateLineTax({
+        grossAmount: gross,
+        quantity,
+        looseQuantity: isSyrup ? 0 : looseQty,
+        unitsPerPack,
+        taxType: resolvedTax.tax_type,
+        taxValue: resolvedTax.tax_value,
+        taxPercent: resolvedTax.tax_percent,
+      });
   const lineTotal = round2(gross + taxAmt - seq.discount_amount);
 
   return {
@@ -909,30 +922,38 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             }
             setInvoiceDiscountPercent(Number(parsed.invoiceDiscountPercent || 0));
             setInvoiceDiscountAmount(Number(parsed.invoiceDiscountAmount || 0));
-            if (
-              parsed.customerFilerStatus &&
-              ['Filer', 'Non-Filer', 'Exempt'].includes(String(parsed.customerFilerStatus))
-            ) {
-              setCustomerFilerStatus(parsed.customerFilerStatus);
-            } else {
-              const draftCust = partyCusts.find((c: any) => Number(c.id) === Number(parsed.customerAccountId || 0));
-              const draftWalkin = partyCusts.find((c: any) => c.account_code === 'CUS-1001');
-              const resolvedFiler = (draftCust?.filer_status || draftWalkin?.filer_status || 'Filer') as
-                | 'Filer'
-                | 'Non-Filer'
-                | 'Exempt';
-              setCustomerFilerStatus(resolvedFiler);
-            }
+            const draftCust = partyCusts.find((c: any) => Number(c.id) === Number(parsed.customerAccountId || 0));
+            const draftWalkin = partyCusts.find((c: any) => c.account_code === 'CUS-1001');
+            const custFilerFromMaster = draftCust?.filer_status
+              ? normalizeFilerStatus(draftCust.filer_status, 'Filer')
+              : null;
+            const resolvedDraftFiler: 'Filer' | 'Non-Filer' | 'Exempt' =
+              custFilerFromMaster === 'Exempt'
+                ? 'Exempt'
+                : parsed.customerFilerStatus
+                ? normalizeFilerStatus(parsed.customerFilerStatus, custFilerFromMaster || 'Filer')
+                : custFilerFromMaster ||
+                  normalizeFilerStatus(draftWalkin?.filer_status, 'Filer');
+            const isDraftExempt = resolvedDraftFiler === 'Exempt';
+            setCustomerFilerStatus(resolvedDraftFiler);
             setAdvanceTaxApplicable(
-              parsed.advanceTaxApplicable !== undefined ? Boolean(parsed.advanceTaxApplicable) : true
+              isDraftExempt
+                ? false
+                : parsed.advanceTaxApplicable !== undefined
+                ? Boolean(parsed.advanceTaxApplicable)
+                : true
             );
             setAdvanceTaxRate(
-              parsed.advanceTaxRate !== undefined
+              isDraftExempt
+                ? 0
+                : parsed.advanceTaxRate !== undefined
                 ? Number(parsed.advanceTaxRate)
+                : resolvedDraftFiler === 'Non-Filer'
+                ? Number(taxRes.settings?.non_filer_rate ?? 2.5)
                 : Number(taxRes.settings?.filer_rate ?? 0.5)
             );
-            setIsTaxOverridden(Boolean(parsed.isTaxOverridden));
-            setTaxOverrideReason(parsed.taxOverrideReason || '');
+            setIsTaxOverridden(isDraftExempt ? false : Boolean(parsed.isTaxOverridden));
+            setTaxOverrideReason(isDraftExempt ? '' : parsed.taxOverrideReason || '');
             if (parsed.paidAmountInput !== undefined && parsed.paidAmountInput !== null) {
               setPaidAmountInput(String(parsed.paidAmountInput));
             }
@@ -943,7 +964,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               parsed.allowNegativeStock !== undefined ? Boolean(parsed.allowNegativeStock) : true
             );
             setRemarks(parsed.remarks || '');
-            setRows(ensureMinimumRows(parsed.rows.map((r: DatasheetRow) => recalcRow(r))));
+            setRows(ensureMinimumRows(parsed.rows.map((r: DatasheetRow) => recalcRow(r, isDraftExempt))));
             draftRestoredRef.current = true;
             return;
           }
@@ -956,8 +977,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         setInvoiceNumber(nextNumRes.nextInvoiceNumber);
       }
       const walkinCust = partyCusts.find((c: any) => c.account_code === 'CUS-1001');
-      if (walkinCust && ['Filer', 'Non-Filer', 'Exempt'].includes(String(walkinCust.filer_status))) {
-        setCustomerFilerStatus(walkinCust.filer_status as 'Filer' | 'Non-Filer' | 'Exempt');
+      if (walkinCust) {
+        const walkinFiler = normalizeFilerStatus(walkinCust.filer_status, 'Filer');
+        setCustomerFilerStatus(walkinFiler);
+        setAdvanceTaxApplicable(walkinFiler !== 'Exempt');
+        if (walkinFiler === 'Exempt') {
+          setAdvanceTaxRate(0);
+        }
       }
       // Requirement 7: New Sales Invoice must start with an empty Customer field (never auto-select previous/default customer)
       if (activeSalesmen.length > 0 && !salesmanId) {
@@ -1090,7 +1116,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                 if (calc.bonus_quantity > 0) {
                   updated.bonus_quantity = round2(calc.bonus_quantity);
                 }
-                next[rowIndex] = recalcRow(updated);
+                next[rowIndex] = recalcRow(updated, isCustomerTaxExemptRef.current);
                 return next;
               });
             }
@@ -1199,7 +1225,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                 if (calc.bonus_quantity > 0) {
                   updated.bonus_quantity = round2(calc.bonus_quantity);
                 }
-                next[rowIndex] = recalcRow(updated);
+                next[rowIndex] = recalcRow(updated, isCustomerTaxExemptRef.current);
                 return next;
               });
             }
@@ -1255,7 +1281,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               if (calc.bonus_quantity > 0) {
                 updated.bonus_quantity = round2(calc.bonus_quantity);
               }
-              next[rowIndex] = recalcRow(updated);
+              next[rowIndex] = recalcRow(updated, isCustomerTaxExemptRef.current);
               return next;
             });
           }
@@ -1446,20 +1472,25 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         setInvoiceDiscountPercent(Number(inv.invoice_discount_percent || 0));
         setInvoiceDiscountAmount(Number(inv.invoice_discount_amount || 0));
         const resumedCust = customers.find((c) => Number(c.id) === Number(inv.customer_account_id || 0));
-        const resumedFiler = (
-          ['Filer', 'Non-Filer', 'Exempt'].includes(String(inv.customer_filer_status))
-            ? inv.customer_filer_status
-            : resumedCust?.filer_status || 'Filer'
-        ) as 'Filer' | 'Non-Filer' | 'Exempt';
+        const resumedMasterFiler = resumedCust?.filer_status
+          ? normalizeFilerStatus(resumedCust.filer_status, 'Filer')
+          : null;
+        const resumedFiler: 'Filer' | 'Non-Filer' | 'Exempt' =
+          resumedMasterFiler === 'Exempt'
+            ? 'Exempt'
+            : normalizeFilerStatus(inv.customer_filer_status, resumedMasterFiler || 'Filer');
+        const resumedIsExempt = resumedFiler === 'Exempt';
         setCustomerFilerStatus(resumedFiler);
         setAdvanceTaxApplicable(
-          inv.advance_tax_applicable !== undefined && inv.advance_tax_applicable !== null
+          resumedIsExempt
+            ? false
+            : inv.advance_tax_applicable !== undefined && inv.advance_tax_applicable !== null
             ? Boolean(Number(inv.advance_tax_applicable))
             : true
         );
-        setAdvanceTaxRate(Number(inv.advance_tax_rate ?? 0));
-        setIsTaxOverridden(Boolean(inv.is_tax_overridden));
-        setTaxOverrideReason(String(inv.tax_override_reason || ''));
+        setAdvanceTaxRate(resumedIsExempt ? 0 : Number(inv.advance_tax_rate ?? 0));
+        setIsTaxOverridden(resumedIsExempt ? false : Boolean(inv.is_tax_overridden));
+        setTaxOverrideReason(resumedIsExempt ? '' : String(inv.tax_override_reason || ''));
         const rawPaidAmt = Number(inv.paid_amount ?? 0);
         const safePaidAmt = Number.isFinite(rawPaidAmt) ? Math.max(0, rawPaidAmt) : 0;
         setPaidAmountManuallyEdited(true);
@@ -1609,7 +1640,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               isRateManuallyEdited: true,
               isLooseRateManuallyEdited: true,
               rateSuggestionSource: 'manual',
-            });
+            }, resumedIsExempt);
           });
           setRows(ensureMinimumRows(loadedRows));
         } else {
@@ -1736,9 +1767,45 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       ? customers.find((c) => Number(c.id) === Number(customerAccountId))
       : customers.find((c) => c.account_code === 'CUS-1001')) || null;
 
+  // Customer Tax Exemption Rule: Customer.TaxExempted = TRUE takes priority over all automatic tax rules
+  const isCustomerTaxExempt =
+    customerFilerStatus === 'Exempt' ||
+    normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt';
+
+  const isCustomerTaxExemptRef = useRef<boolean>(isCustomerTaxExempt);
+  useEffect(() => {
+    isCustomerTaxExemptRef.current = isCustomerTaxExempt;
+  }, [isCustomerTaxExempt]);
+
+  // Immediately enforce Exempt status & recalculate all existing rows whenever customer or exemption status changes
+  useEffect(() => {
+    if (normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt') {
+      if (customerFilerStatus !== 'Exempt') setCustomerFilerStatus('Exempt');
+      if (advanceTaxApplicable) setAdvanceTaxApplicable(false);
+      if (advanceTaxRate !== 0) setAdvanceTaxRate(0);
+      if (isTaxOverridden) setIsTaxOverridden(false);
+    }
+    setRows((prev) => {
+      let changed = false;
+      const next = prev.map((r) => {
+        if (!r.item_id) return r;
+        const recalculated = recalcRow(r, isCustomerTaxExempt);
+        if (
+          recalculated.tax_amount !== r.tax_amount ||
+          recalculated.line_total !== r.line_total
+        ) {
+          changed = true;
+          return recalculated;
+        }
+        return r;
+      });
+      return changed ? next : prev;
+    });
+  }, [selectedCustomer?.id, selectedCustomer?.filer_status, isCustomerTaxExempt, customerFilerStatus, advanceTaxApplicable, advanceTaxRate, isTaxOverridden]);
+
   // Configured Advance Tax Rate based on Customer Filer Status & Active Settings (matches Purchase logic)
   const taxSettingsActive = !taxSettings || taxSettings.status === 'Active';
-  const configuredTaxRate = !taxSettingsActive
+  const configuredTaxRate = isCustomerTaxExempt || !taxSettingsActive
     ? 0
     : customerFilerStatus === 'Filer'
     ? round2(taxSettings?.filer_rate ?? 0.5)
@@ -1747,10 +1814,15 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     : round2(taxSettings?.exempt_rate ?? 0);
 
   useEffect(() => {
+    if (isCustomerTaxExempt) {
+      setAdvanceTaxRate(0);
+      setAdvanceTaxApplicable(false);
+      return;
+    }
     if (!isTaxOverridden) {
       setAdvanceTaxRate(configuredTaxRate);
     }
-  }, [configuredTaxRate, isTaxOverridden]);
+  }, [configuredTaxRate, isTaxOverridden, isCustomerTaxExempt]);
 
   // Switch Retail / Wholesale Invoice Type for newly added items ONLY (existing rows strictly retain their prices)
   const handleInvoiceTypeChange = (newType: SalesInvoiceType) => {
@@ -2134,7 +2206,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         lastCustomerInvoiceNo: isSameItem ? targetRow.lastCustomerInvoiceNo : null,
         lastCustomerSoldQty: isSameItem ? targetRow.lastCustomerSoldQty : null,
         previousCustomerSaleRateBeforeLast: isSameItem ? targetRow.previousCustomerSaleRateBeforeLast : null,
-      });
+      }, isCustomerTaxExemptRef.current);
       return ensureMinimumRows(updated);
     });
 
@@ -2629,7 +2701,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             isLooseRateManuallyEdited: true,
             isRateManuallyEdited: true,
             rateSuggestionSource: 'customer_last_sale',
-          });
+          }, isCustomerTaxExemptRef.current);
         } else {
           const upp = Math.max(1, Number(current.units_per_pack || 1));
           const selectedLooseRate =
@@ -2640,7 +2712,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             ...current,
             loose_rate: selectedLooseRate,
             isLooseRateManuallyEdited: true,
-          });
+          }, isCustomerTaxExemptRef.current);
         }
         return next;
       });
@@ -3236,7 +3308,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         discount_2_percent: clampDiscountPercent(r.lastCustomerDiscount2Percent ?? 0),
         isRateManuallyEdited: false,
         rateSuggestionSource: 'customer_last_sale',
-      });
+      }, isCustomerTaxExemptRef.current);
       return next;
     });
   };
@@ -3309,7 +3381,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         (current as any)[field] = value;
       }
 
-      next[rowIndex] = recalcRow(current);
+      next[rowIndex] = recalcRow(current, isCustomerTaxExemptRef.current);
       return next;
     });
   };
@@ -3636,7 +3708,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         if (colSet.has('loose_rate')) updated.loose_rate = 0;
         if (colSet.has('bonus_quantity')) updated.bonus_quantity = 0;
         if (colSet.has('remarks')) updated.remarks = '';
-        return recalcRow(updated);
+        return recalcRow(updated, isCustomerTaxExemptRef.current);
       })
     );
     setSelectedColKeys([]);
@@ -3668,7 +3740,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       next[index] = recalcRow({
         ...next[index],
         ...copiedRowData,
-      });
+      }, isCustomerTaxExemptRef.current);
       return next;
     });
     setSuccessMsg(`Pasted values into Row #${index + 1}.`);
@@ -3691,9 +3763,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
   const totalDiscount = round2(itemDiscountTotal + computedInvoiceDiscAmt);
   const taxableAmount = round2(grossAmount - totalDiscount);
-  const gstAmount = round2(validRows.reduce((s, r) => s + r.tax_amount, 0));
+  const gstAmount = isCustomerTaxExempt
+    ? 0
+    : round2(validRows.reduce((s, r) => s + r.tax_amount, 0));
 
-  const effectiveAdvTaxRate = advanceTaxApplicable
+  const effectiveAdvTaxRate = isCustomerTaxExempt
+    ? 0
+    : advanceTaxApplicable
     ? isTaxOverridden
       ? Math.max(0, round2(advanceTaxRate))
       : configuredTaxRate
@@ -3705,11 +3781,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       : advTaxBasis === 'gross_amount'
       ? grossAmount
       : round2(taxableAmount + gstAmount);
-  const advanceTaxAmount = advanceTaxApplicable
+  const advanceTaxAmount = isCustomerTaxExempt
+    ? 0
+    : advanceTaxApplicable
     ? round2((advanceTaxBase * effectiveAdvTaxRate) / 100)
     : 0;
 
-  const totalTax = round2(gstAmount + advanceTaxAmount);
+  const totalTax = isCustomerTaxExempt ? 0 : round2(gstAmount + advanceTaxAmount);
   const netInvoiceAmount = round2(taxableAmount + totalTax);
 
   // Fast O(1) catalog lookup for live ROI & applicable cost calculation
@@ -3893,14 +3971,18 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     setInvoiceDiscountPercent(0);
     setInvoiceDiscountAmount(0);
     const walkinCust = customers.find((c) => c.account_code === 'CUS-1001');
-    const defaultFiler = (
-      ['Filer', 'Non-Filer', 'Exempt'].includes(String(walkinCust?.filer_status))
-        ? walkinCust?.filer_status
-        : 'Filer'
-    ) as 'Filer' | 'Non-Filer' | 'Exempt';
+    const defaultFiler = normalizeFilerStatus(walkinCust?.filer_status, 'Filer');
+    const isDefaultExempt = defaultFiler === 'Exempt';
     setCustomerFilerStatus(defaultFiler);
-    setAdvanceTaxApplicable(true);
+    setAdvanceTaxApplicable(!isDefaultExempt);
     setIsTaxOverridden(false);
+    setAdvanceTaxRate(
+      isDefaultExempt
+        ? 0
+        : defaultFiler === 'Non-Filer'
+        ? round2(taxSettings?.non_filer_rate ?? 2.5)
+        : round2(taxSettings?.filer_rate ?? 0.5)
+    );
     setTaxOverrideReason('');
     setPaidAmountManuallyEdited(false);
     setPaidAmountInput('');
@@ -4011,7 +4093,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         customer_account_id: customerAccountId,
         customer_name: selectedCustomer?.account_name || 'Walk-in Cash Customer',
         buyer_name: buyerName.trim(),
-        customer_filer_status: customerFilerStatus,
+        customer_filer_status: isCustomerTaxExempt ? 'Exempt' : customerFilerStatus,
         salesman_id: salesmanId,
         salesman,
         deliveryman_id: deliverymanId,
@@ -4026,14 +4108,15 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         invoice_discount_amount: computedInvoiceDiscAmt,
         discount_override_by: discountOverrideBy || null,
         discount_override_reason: discountOverrideReason || null,
-        advance_tax_applicable: advanceTaxApplicable ? 1 : 0,
-        advance_tax_rate: effectiveAdvTaxRate,
-        advance_tax_amount: advanceTaxAmount,
-        tax_amount: totalTax,
+        advance_tax_applicable: !isCustomerTaxExempt && advanceTaxApplicable ? 1 : 0,
+        advance_tax_rate: isCustomerTaxExempt ? 0 : effectiveAdvTaxRate,
+        advance_tax_amount: isCustomerTaxExempt ? 0 : advanceTaxAmount,
+        gst_amount: isCustomerTaxExempt ? 0 : gstAmount,
+        tax_amount: isCustomerTaxExempt ? 0 : totalTax,
         net_total: netInvoiceAmount,
-        is_tax_overridden: isTaxOverridden ? 1 : 0,
-        tax_override_reason: taxOverrideReason || null,
-        tax_override_authorized_by: taxOverrideAuthorizedBy || null,
+        is_tax_overridden: !isCustomerTaxExempt && isTaxOverridden ? 1 : 0,
+        tax_override_reason: isCustomerTaxExempt ? null : taxOverrideReason || null,
+        tax_override_authorized_by: isCustomerTaxExempt ? null : taxOverrideAuthorizedBy || null,
         paid_amount: paidAmount,
         allow_negative_stock: allowNegativeStock ? 1 : 0,
         status: targetStatus,
@@ -4066,8 +4149,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           loose_quantity: r.loose_quantity,
           loose_rate: r.loose_rate,
           tax_type: r.tax_type || 'percentage',
-          tax_value: Number(r.tax_value ?? r.tax_percent ?? 0),
-          tax_percent: r.tax_percent,
+          tax_value: isCustomerTaxExempt ? 0 : Number(r.tax_value ?? r.tax_percent ?? 0),
+          tax_percent: isCustomerTaxExempt ? 0 : r.tax_percent,
+          tax_amount: isCustomerTaxExempt ? 0 : r.tax_amount,
           saved_cost_price_per_unit: r.saved_cost_price_per_unit ?? null,
           remarks: String(r.remarks || '').trim(),
         })),
@@ -4246,7 +4330,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       customer_code: selectedCustomer?.account_code || '',
       customer_phone: selectedCustomer?.phone || '',
       customer_address: selectedCustomer?.address || '',
-      customer_filer_status: customerFilerStatus,
+      customer_filer_status: isCustomerTaxExempt ? 'Exempt' : customerFilerStatus,
       salesman_id: salesmanId,
       salesman: salesman || 'Counter Pharmacist',
       deliveryman_id: deliverymanId,
@@ -4263,13 +4347,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       invoice_discount_amount: computedInvoiceDiscAmt,
       discount_amount: totalDiscount,
       taxable_amount: taxableAmount,
-      gst_amount: gstAmount,
-      advance_tax_applicable: advanceTaxApplicable ? 1 : 0,
-      advance_tax_rate: effectiveAdvTaxRate,
-      advance_tax_amount: advanceTaxAmount,
-      is_tax_overridden: isTaxOverridden ? 1 : 0,
-      tax_override_reason: taxOverrideReason || null,
-      tax_amount: totalTax,
+      gst_amount: isCustomerTaxExempt ? 0 : gstAmount,
+      advance_tax_applicable: !isCustomerTaxExempt && advanceTaxApplicable ? 1 : 0,
+      advance_tax_rate: isCustomerTaxExempt ? 0 : effectiveAdvTaxRate,
+      advance_tax_amount: isCustomerTaxExempt ? 0 : advanceTaxAmount,
+      is_tax_overridden: !isCustomerTaxExempt && isTaxOverridden ? 1 : 0,
+      tax_override_reason: isCustomerTaxExempt ? null : taxOverrideReason || null,
+      tax_amount: isCustomerTaxExempt ? 0 : totalTax,
       net_total: netInvoiceAmount,
       previous_customer_balance: prevCustomerBalance,
       previous_balance_type: prevBalanceType,
@@ -4369,7 +4453,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       customer_code: selectedCustomer?.account_code || '',
       customer_phone: selectedCustomer?.phone || '',
       customer_address: selectedCustomer?.address || '',
-      customer_filer_status: customerFilerStatus,
+      customer_filer_status: isCustomerTaxExempt ? 'Exempt' : customerFilerStatus,
       salesman_id: salesmanId,
       salesman: salesman || 'Counter Pharmacist',
       deliveryman_id: deliverymanId,
@@ -4386,13 +4470,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       invoice_discount_amount: computedInvoiceDiscAmt,
       discount_amount: totalDiscount,
       taxable_amount: taxableAmount,
-      gst_amount: gstAmount,
-      advance_tax_applicable: advanceTaxApplicable ? 1 : 0,
-      advance_tax_rate: effectiveAdvTaxRate,
-      advance_tax_amount: advanceTaxAmount,
-      is_tax_overridden: isTaxOverridden ? 1 : 0,
-      tax_override_reason: taxOverrideReason || null,
-      tax_amount: totalTax,
+      gst_amount: isCustomerTaxExempt ? 0 : gstAmount,
+      advance_tax_applicable: !isCustomerTaxExempt && advanceTaxApplicable ? 1 : 0,
+      advance_tax_rate: isCustomerTaxExempt ? 0 : effectiveAdvTaxRate,
+      advance_tax_amount: isCustomerTaxExempt ? 0 : advanceTaxAmount,
+      is_tax_overridden: !isCustomerTaxExempt && isTaxOverridden ? 1 : 0,
+      tax_override_reason: isCustomerTaxExempt ? null : taxOverrideReason || null,
+      tax_amount: isCustomerTaxExempt ? 0 : totalTax,
       net_total: netInvoiceAmount,
       previous_customer_balance: prevCustomerBalance,
       previous_balance_type: prevBalanceType,
@@ -4467,7 +4551,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       customer_code: selectedCustomer?.account_code || 'CUS-1001',
       customer_name: selectedCustomer?.account_name || 'Walk-in Cash Customer',
       buyer_name: buyerName.trim(),
-      customer_filer_status: customerFilerStatus,
+      customer_filer_status: isCustomerTaxExempt ? 'Exempt' : customerFilerStatus,
       salesman: salesman || 'Counter Pharmacist',
       deliveryman_name: deliverymanName || '',
       invoice_type: invoiceType,
@@ -4478,9 +4562,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       invoice_discount_amount: computedInvoiceDiscAmt,
       discount_amount: round2(itemDiscountTotal + computedInvoiceDiscAmt),
       taxable_amount: taxableAmount,
-      advance_tax_rate: effectiveAdvTaxRate,
-      advance_tax_amount: advanceTaxAmount,
-      tax_amount: totalTax,
+      advance_tax_rate: isCustomerTaxExempt ? 0 : effectiveAdvTaxRate,
+      advance_tax_amount: isCustomerTaxExempt ? 0 : advanceTaxAmount,
+      tax_amount: isCustomerTaxExempt ? 0 : totalTax,
       net_total: netInvoiceAmount,
       paid_amount: paidAmount,
       balance_amount: remainingBalance,
@@ -4707,12 +4791,18 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         status: 'Active',
       });
       await loadReferenceData();
+      const normalizedQuickFiler = normalizeFilerStatus(newCustFilerStatus, 'Non-Filer');
+      const isQuickExempt = normalizedQuickFiler === 'Exempt';
       const createdId = res.account?.id || res.data?.id;
       if (createdId) {
         setCustomerAccountId(Number(createdId));
-        setCustomerFilerStatus(newCustFilerStatus);
+        setCustomerFilerStatus(normalizedQuickFiler);
         setIsTaxOverridden(false);
-        setAdvanceTaxApplicable(true);
+        setAdvanceTaxApplicable(!isQuickExempt);
+        if (isQuickExempt) {
+          setAdvanceTaxRate(0);
+        }
+        setRows((prev) => prev.map((r) => (r.item_id ? recalcRow(r, isQuickExempt) : r)));
       }
       setActiveCustomerShortcut(null);
       setSuccessMsg(`Customer "${newCustName}" created and selected for this invoice.`);
@@ -4893,28 +4983,30 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     if (id > 0) {
       refreshCustomerBalanceSummary(id, editingSaleId);
       const chosenCust = customers.find((c) => Number(c.id) === id);
-      const resolvedFiler = (
-        ['Filer', 'Non-Filer', 'Exempt'].includes(String(chosenCust?.filer_status))
-          ? chosenCust?.filer_status
-          : 'Filer'
-      ) as 'Filer' | 'Non-Filer' | 'Exempt';
+      const resolvedFiler = normalizeFilerStatus(chosenCust?.filer_status, 'Filer');
+      const isExempt = resolvedFiler === 'Exempt';
       setCustomerFilerStatus(resolvedFiler);
       setIsTaxOverridden(false);
-      setAdvanceTaxApplicable(true);
+      setAdvanceTaxApplicable(!isExempt);
+      if (isExempt) {
+        setAdvanceTaxRate(0);
+      }
+      setRows((prev) => prev.map((r) => (r.item_id ? recalcRow(r, isExempt) : r)));
       if (chosenCust?.assigned_salesman_id && (!salesmanId || salesman === 'Counter Pharmacist')) {
         setSalesmanId(Number(chosenCust.assigned_salesman_id));
         setSalesman(chosenCust.assigned_salesman_name || 'Counter Pharmacist');
       }
     } else {
       const walkinCust = customers.find((c) => c.account_code === 'CUS-1001');
-      const walkinFiler = (
-        ['Filer', 'Non-Filer', 'Exempt'].includes(String(walkinCust?.filer_status))
-          ? walkinCust?.filer_status
-          : 'Filer'
-      ) as 'Filer' | 'Non-Filer' | 'Exempt';
+      const walkinFiler = normalizeFilerStatus(walkinCust?.filer_status, 'Filer');
+      const isExempt = walkinFiler === 'Exempt';
       setCustomerFilerStatus(walkinFiler);
       setIsTaxOverridden(false);
-      setAdvanceTaxApplicable(true);
+      setAdvanceTaxApplicable(!isExempt);
+      if (isExempt) {
+        setAdvanceTaxRate(0);
+      }
+      setRows((prev) => prev.map((r) => (r.item_id ? recalcRow(r, isExempt) : r)));
       setLiveBalanceSummary(null);
     }
   };
@@ -6158,14 +6250,22 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                 {/* Quick Utility Buttons */}
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <select
-                    value={customerFilerStatus}
+                    value={isCustomerTaxExempt ? 'Exempt' : customerFilerStatus}
+                    disabled={normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt'}
                     onChange={(e) => {
-                      setCustomerFilerStatus(e.target.value as 'Filer' | 'Non-Filer' | 'Exempt');
+                      const nextFiler = normalizeFilerStatus(e.target.value, 'Filer');
+                      const isNextExempt = nextFiler === 'Exempt';
+                      setCustomerFilerStatus(nextFiler);
                       setIsTaxOverridden(false);
-                      setAdvanceTaxApplicable(true);
+                      setAdvanceTaxApplicable(!isNextExempt);
+                      if (isNextExempt) setAdvanceTaxRate(0);
                     }}
-                    className="px-2.5 py-1 text-xs font-semibold rounded-lg border border-slate-200 bg-slate-50 hover:bg-white text-slate-800 outline-none focus:border-emerald-500 cursor-pointer"
-                    title="Customer FBR Filer Status (Auto Advance Tax)"
+                    className="px-2.5 py-1 text-xs font-semibold rounded-lg border border-slate-200 bg-slate-50 hover:bg-white text-slate-800 outline-none focus:border-emerald-500 cursor-pointer disabled:bg-emerald-50 disabled:text-emerald-800 disabled:border-emerald-300"
+                    title={
+                      normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt'
+                        ? 'Customer is Tax Exempted in Customer Master (0% Sales Tax & 0% Advance Tax)'
+                        : 'Customer FBR Filer Status (Auto Advance Tax)'
+                    }
                   >
                     <option value="Filer">Filer ({taxSettings?.filer_rate ?? 0.5}%)</option>
                     <option value="Non-Filer">Non-Filer ({taxSettings?.non_filer_rate ?? 2.5}%)</option>
@@ -7681,7 +7781,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       isLooseRateManuallyEdited: true,
                       isRateManuallyEdited: true,
                       rateSuggestionSource: 'customer_last_sale',
-                    });
+                    }, isCustomerTaxExemptRef.current);
                     return next;
                   });
                 }}
@@ -8221,14 +8321,22 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               <div className="w-[140px] shrink-0 flex items-center gap-1">
                 <label className="font-bold text-slate-600 whitespace-nowrap">FBR:</label>
                 <select
-                  value={customerFilerStatus}
+                  value={isCustomerTaxExempt ? 'Exempt' : customerFilerStatus}
+                  disabled={normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt'}
                   onChange={(e) => {
-                    setCustomerFilerStatus(e.target.value as 'Filer' | 'Non-Filer' | 'Exempt');
+                    const nextFiler = normalizeFilerStatus(e.target.value, 'Filer');
+                    const isNextExempt = nextFiler === 'Exempt';
+                    setCustomerFilerStatus(nextFiler);
                     setIsTaxOverridden(false);
-                    setAdvanceTaxApplicable(true);
+                    setAdvanceTaxApplicable(!isNextExempt);
+                    if (isNextExempt) setAdvanceTaxRate(0);
                   }}
-                  className="w-full min-w-0 px-1 py-0 font-bold rounded border border-slate-300 bg-white text-slate-900"
-                  title="Customer FBR Filer Status (Auto Advance Tax)"
+                  className="w-full min-w-0 px-1 py-0 font-bold rounded border border-slate-300 bg-white text-slate-900 disabled:bg-emerald-50 disabled:text-emerald-800"
+                  title={
+                    normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt'
+                      ? 'Customer is Tax Exempted in Customer Master (0% Sales Tax & 0% Advance Tax)'
+                      : 'Customer FBR Filer Status (Auto Advance Tax)'
+                  }
                 >
                   <option value="Filer">Filer ({taxSettings?.filer_rate ?? 0.5}%)</option>
                   <option value="Non-Filer">Non-Filer ({taxSettings?.non_filer_rate ?? 2.5}%)</option>
@@ -9509,7 +9617,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     isLooseRateManuallyEdited: true,
                     isRateManuallyEdited: true,
                     rateSuggestionSource: 'customer_last_sale',
-                  });
+                  }, isCustomerTaxExemptRef.current);
                   return next;
                 });
               }}
@@ -9847,19 +9955,25 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             </div>
 
             <div className="space-y-3">
+              {normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt' && (
+                <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-bold">
+                  This customer is marked as Tax Exempted in Customer Master. Sales Tax (0%) and Advance Tax (0%) are enforced automatically.
+                </div>
+              )}
               <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-300 bg-white cursor-pointer">
                 <span className="font-bold text-slate-800">
                   Apply Advance Tax on this Sales Invoice
                 </span>
                 <input
                   type="checkbox"
-                  checked={advanceTaxApplicable}
+                  disabled={normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt'}
+                  checked={!isCustomerTaxExempt && advanceTaxApplicable}
                   onChange={(e) => setAdvanceTaxApplicable(e.target.checked)}
                   className="w-4 h-4"
                 />
               </label>
 
-              {advanceTaxApplicable && (
+              {!isCustomerTaxExempt && advanceTaxApplicable && (
                 <>
                   <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
                     <span className="font-semibold text-slate-700">
@@ -10946,7 +11060,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               isLooseRateManuallyEdited: true,
               isRateManuallyEdited: true,
               rateSuggestionSource: 'customer_last_sale',
-            });
+            }, isCustomerTaxExemptRef.current);
             return next;
           });
           setPriceHistoryModalState((prev) => ({ ...prev, isOpen: false }));
@@ -11211,7 +11325,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     : r.lastPurchaseCostRate,
                 saved_cost_price_per_unit: null,
                 saved_fifo_batches_json: null,
-              });
+              }, isCustomerTaxExemptRef.current);
             })
           );
 

@@ -29,6 +29,7 @@ import {
   Check,
   X,
   ArrowUpDown,
+  Link2,
 } from 'lucide-react';
 import { ReportZoomWrapper } from '../common/PreviewZoomControls';
 import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
@@ -171,6 +172,7 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
   const [employees, setEmployees] = useState<Array<Record<string, any>>>([]);
   const [nextEmployeeCode, setNextEmployeeCode] = useState<string>('EMP-001');
   const [financialAccounts, setFinancialAccounts] = useState<Array<Record<string, any>>>([]);
+  const [linkableAccounts, setLinkableAccounts] = useState<Array<Record<string, any>>>([]);
 
   // Employee Filters & Modal
   const [empSearch, setEmpSearch] = useState<string>('');
@@ -193,6 +195,10 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
     leaving_date: '',
     employment_status: 'Active',
     basic_salary: '',
+    opening_balance: '',
+    opening_balance_type: 'Credit',
+    account_mode: 'auto',
+    linked_account_id: '',
     payment_method: 'Cash',
     bank_name: '',
     bank_account_title: '',
@@ -203,6 +209,25 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
     remarks: '',
   });
   const [ledgerEmployeeDetail, setLedgerEmployeeDetail] = useState<Record<string, any> | null>(null);
+  const [setAccountEmployee, setSetAccountEmployee] = useState<Record<string, any> | null>(null);
+  const [setAccountForm, setSetAccountForm] = useState({
+    account_mode: 'auto' as 'auto' | 'existing' | 'none',
+    linked_account_id: '',
+    opening_balance: '',
+    opening_balance_type: 'Credit' as 'Credit' | 'Debit',
+  });
+  const [savingSetAccount, setSavingSetAccount] = useState<boolean>(false);
+
+  const [payDueEmployee, setPayDueEmployee] = useState<Record<string, any> | null>(null);
+  const [payDueForm, setPayDueForm] = useState({
+    payment_amount: '',
+    payment_date: todayStr,
+    payment_mode: 'Cash',
+    financial_account_id: '',
+    reference_number: '',
+    remarks: '',
+  });
+  const [savingPayDue, setSavingPayDue] = useState<boolean>(false);
 
   // Attendance State
   const [attendanceViewMode, setAttendanceViewMode] = useState<'daily' | 'calendar'>('daily');
@@ -311,12 +336,14 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
   const loadCoreData = useCallback(async () => {
     try {
       setLoading(true);
-      const [dashRes, empRes] = await Promise.all([
+      const [dashRes, empRes, linkAccRes] = await Promise.all([
         payrollFetch(`/dashboard?month=${selectedMonth}&year=${selectedYear}&date=${attendanceDate}`),
         payrollFetch(`/employees?status=${empStatusFilter}&department=${empDeptFilter}&search=${encodeURIComponent(empSearch)}`),
+        payrollFetch('/employees/linkable-accounts').catch(() => ({ data: [] })),
       ]);
       setDashboardData(dashRes.data);
       setFinancialAccounts(dashRes.data?.financial_accounts || []);
+      setLinkableAccounts(linkAccRes.data || []);
       setEmployees(empRes.data || []);
       if (empRes.next_employee_code) {
         setNextEmployeeCode(empRes.next_employee_code);
@@ -325,6 +352,7 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
         const defaultCash = dashRes.data.financial_accounts[0];
         setPaymentForm((prev) => ({ ...prev, financial_account_id: String(defaultCash.id) }));
         setAdvLoanForm((prev) => ({ ...prev, financial_account_id: String(defaultCash.id) }));
+        setPayDueForm((prev) => ({ ...prev, financial_account_id: String(defaultCash.id) }));
       }
     } catch (err: unknown) {
       showToast('error', err instanceof Error ? err.message : 'Failed to load payroll data');
@@ -527,6 +555,10 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
       leaving_date: '',
       employment_status: 'Active',
       basic_salary: '',
+      opening_balance: '',
+      opening_balance_type: 'Credit',
+      account_mode: 'auto',
+      linked_account_id: '',
       payment_method: 'Cash',
       bank_name: '',
       bank_account_title: '',
@@ -556,6 +588,10 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
       leaving_date: String(emp.leaving_date || ''),
       employment_status: String(emp.employment_status || 'Active'),
       basic_salary: emp.basic_salary ? String(emp.basic_salary) : '',
+      opening_balance: Number(emp.opening_balance) > 0 ? String(emp.opening_balance) : '',
+      opening_balance_type: emp.opening_balance_type === 'Debit' ? 'Debit' : 'Credit',
+      account_mode: 'keep',
+      linked_account_id: emp.linked_account_id ? String(emp.linked_account_id) : '',
       payment_method: String(emp.payment_method || 'Cash'),
       bank_name: String(emp.bank_name || ''),
       bank_account_title: String(emp.bank_account_title || ''),
@@ -583,22 +619,22 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
   const handleSaveEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const payload = {
+        ...empForm,
+        basic_salary: Number(empForm.basic_salary) || 0,
+        opening_balance: Number(empForm.opening_balance) || 0,
+        linked_account_id: empForm.linked_account_id ? Number(empForm.linked_account_id) : undefined,
+      };
       if (editingEmployee) {
         await payrollFetch(`/employees/${editingEmployee.id}`, {
           method: 'PUT',
-          body: JSON.stringify({
-            ...empForm,
-            basic_salary: Number(empForm.basic_salary) || 0,
-          }),
+          body: JSON.stringify(payload),
         });
         showToast('success', `Updated employee ${editingEmployee.employee_code}.`);
       } else {
         const res = await payrollFetch('/employees', {
           method: 'POST',
-          body: JSON.stringify({
-            ...empForm,
-            basic_salary: Number(empForm.basic_salary) || 0,
-          }),
+          body: JSON.stringify(payload),
         });
         showToast('success', `Registered ${res.data?.employee_code} - ${res.data?.full_name}.`);
       }
@@ -632,6 +668,91 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
       setLedgerEmployeeDetail(res.data);
     } catch (err: unknown) {
       showToast('error', err instanceof Error ? err.message : 'Failed to load employee ledger');
+    }
+  };
+
+  const openSetAccountModal = (emp: Record<string, any>) => {
+    setSetAccountEmployee(emp);
+    setSetAccountForm({
+      account_mode: emp.linked_account_id ? 'existing' : 'auto',
+      linked_account_id: emp.linked_account_id ? String(emp.linked_account_id) : '',
+      opening_balance: Number(emp.opening_balance) > 0 ? String(emp.opening_balance) : '0',
+      opening_balance_type: emp.opening_balance_type === 'Debit' ? 'Debit' : 'Credit',
+    });
+  };
+
+  const handleSaveSetAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!setAccountEmployee) return;
+    try {
+      setSavingSetAccount(true);
+      const res = await payrollFetch(`/employees/${setAccountEmployee.id}/set-account`, {
+        method: 'POST',
+        body: JSON.stringify({
+          account_mode: setAccountForm.account_mode,
+          linked_account_id:
+            setAccountForm.account_mode === 'existing' ? Number(setAccountForm.linked_account_id) || 0 : undefined,
+          opening_balance: Number(setAccountForm.opening_balance) || 0,
+          opening_balance_type: setAccountForm.opening_balance_type,
+        }),
+      });
+      showToast('success', res.message || 'Employee account & opening balance updated.');
+      const targetId = Number(setAccountEmployee.id);
+      setSetAccountEmployee(null);
+      await loadCoreData();
+      if (ledgerEmployeeDetail && Number(ledgerEmployeeDetail.employee?.id) === targetId) {
+        await handleOpenEmployeeLedger(targetId);
+      }
+    } catch (err: unknown) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to set employee account');
+    } finally {
+      setSavingSetAccount(false);
+    }
+  };
+
+  const openPayDueModal = (emp: Record<string, any>) => {
+    const dueBal = Math.max(0, Number(emp.ledger_balance ?? emp.opening_balance ?? 0));
+    const defaultCashAccId =
+      payDueForm.financial_account_id ||
+      (financialAccounts.length > 0 ? String(financialAccounts[0].id) : '');
+    setPayDueEmployee(emp);
+    setPayDueForm({
+      payment_amount: dueBal > 0 ? String(dueBal) : '',
+      payment_date: todayStr,
+      payment_mode: 'Cash',
+      financial_account_id: defaultCashAccId,
+      reference_number: '',
+      remarks: '',
+    });
+  };
+
+  const handleSubmitPayDue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!payDueEmployee) return;
+    try {
+      setSavingPayDue(true);
+      const res = await payrollFetch(`/employees/${payDueEmployee.id}/pay-due`, {
+        method: 'POST',
+        body: JSON.stringify({
+          payment_amount: Number(payDueForm.payment_amount) || 0,
+          payment_date: payDueForm.payment_date,
+          payment_mode: payDueForm.payment_mode,
+          financial_account_id: Number(payDueForm.financial_account_id) || 0,
+          reference_number: payDueForm.reference_number,
+          remarks: payDueForm.remarks,
+        }),
+      });
+      showToast('success', res.message || 'Employee due payment recorded successfully.');
+      const targetId = Number(payDueEmployee.id);
+      setPayDueEmployee(null);
+      await loadCoreData();
+      if (ledgerEmployeeDetail && Number(ledgerEmployeeDetail.employee?.id) === targetId) {
+        await handleOpenEmployeeLedger(targetId);
+      }
+    } catch (err: unknown) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to record due payment');
+    } finally {
+      setSavingPayDue(false);
     }
   };
 
@@ -1119,7 +1240,10 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
                 7. Remaining Salary Payable (LIA-2030)
               </div>
               <div className="text-2xl font-black text-amber-700 mt-1">{formatPKR(kpis.remaining_salary_payable)}</div>
-              <div className="text-xs text-slate-500 mt-1">Finalized unpaid / partially paid net balances</div>
+              <div className="text-xs text-slate-500 mt-1">
+                Total Employee Ledger Due:{' '}
+                <span className="font-bold text-slate-800">{formatPKR(kpis.total_net_employee_payable)}</span>
+              </div>
             </div>
 
             <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs">
@@ -1330,102 +1454,174 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
                     <th className="py-2.5 px-3 text-left">Employee & Father Name</th>
                     <th className="py-2.5 px-3 text-left">Designation / Dept</th>
                     <th className="py-2.5 px-3 text-left">Mobile & CNIC</th>
-                    <th className="py-2.5 px-3 text-center">Joining Date</th>
                     <th className="py-2.5 px-3 text-right">Basic Salary</th>
-                    <th className="py-2.5 px-3 text-right">Adv / Loan Bal</th>
+                    <th className="py-2.5 px-3 text-right">Opening Balance</th>
+                    <th className="py-2.5 px-3 text-left">Linked GL Account</th>
+                    <th className="py-2.5 px-3 text-right">Net Due / Ledger</th>
                     <th className="py-2.5 px-3 text-center">Status</th>
                     <th className="py-2.5 px-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {employees.map((emp) => (
-                    <tr key={emp.id} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-3 font-mono font-bold text-emerald-700">{emp.employee_code}</td>
-                      <td className="py-2.5 px-3">
-                        <div className="flex items-center gap-2.5">
-                          {emp.photo_url ? (
-                            <img
-                              src={emp.photo_url}
-                              alt={emp.full_name}
-                              className="w-8 h-8 rounded-full object-cover border border-slate-300"
-                            />
-                          ) : (
-                            <div className="w-8 h-8 rounded-full bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center">
-                              {String(emp.full_name || 'E').charAt(0)}
-                            </div>
-                          )}
-                          <div>
-                            <div className="font-bold text-slate-900">{emp.full_name}</div>
-                            <div className="text-[11px] text-slate-500">
-                              S/O, D/O: {emp.father_name || '-'}
+                  {employees.map((emp) => {
+                    const obAmt = Number(emp.opening_balance || 0);
+                    const obType = emp.opening_balance_type === 'Debit' ? 'Dr' : 'Cr';
+                    const ledgerBal = Number(emp.ledger_balance || 0);
+                    return (
+                      <tr key={emp.id} className="hover:bg-slate-50">
+                        <td className="py-2.5 px-3 font-mono font-bold text-emerald-700">{emp.employee_code}</td>
+                        <td className="py-2.5 px-3">
+                          <div className="flex items-center gap-2.5">
+                            {emp.photo_url ? (
+                              <img
+                                src={emp.photo_url}
+                                alt={emp.full_name}
+                                className="w-8 h-8 rounded-full object-cover border border-slate-300"
+                              />
+                            ) : (
+                              <div className="w-8 h-8 rounded-full bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center">
+                                {String(emp.full_name || 'E').charAt(0)}
+                              </div>
+                            )}
+                            <div>
+                              <div className="font-bold text-slate-900">{emp.full_name}</div>
+                              <div className="text-[11px] text-slate-500">
+                                S/O, D/O: {emp.father_name || '-'}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="font-semibold text-slate-800">{emp.designation}</div>
-                        <div className="text-[11px] text-slate-500">{emp.department}</div>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="font-medium text-slate-800">{emp.phone || '-'}</div>
-                        <div className="text-[11px] font-mono text-slate-500">{emp.cnic || '-'}</div>
-                      </td>
-                      <td className="py-2.5 px-3 text-center font-mono">{emp.joining_date}</td>
-                      <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
-                        {formatPKR(emp.basic_salary)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono text-[11px]">
-                        <div>Adv: {formatPKR(emp.outstanding_advance)}</div>
-                        <div>Loan: {formatPKR(emp.outstanding_loan)}</div>
-                      </td>
-                      <td className="py-2.5 px-3 text-center">
-                        <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                            emp.employment_status === 'Active'
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-slate-200 text-slate-700'
-                          }`}
-                        >
-                          {emp.employment_status}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-right">
-                        <div className="flex items-center justify-end gap-1">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEmployeeLedger(emp.id)}
-                            className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold flex items-center gap-1 cursor-pointer"
-                            title="View Employee Financial Ledger"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>Ledger</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditEmployeeModal(emp)}
-                            className="px-2 py-1 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold flex items-center gap-1 cursor-pointer"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                            <span>Edit</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleToggleEmployeeStatus(emp)}
-                            className={`px-2 py-1 rounded font-semibold cursor-pointer ${
-                              emp.employment_status === 'Active'
-                                ? 'bg-rose-50 hover:bg-rose-100 text-rose-700'
-                                : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700'
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-semibold text-slate-800">{emp.designation}</div>
+                          <div className="text-[11px] text-slate-500">{emp.department}</div>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-medium text-slate-800">{emp.phone || '-'}</div>
+                          <div className="text-[11px] font-mono text-slate-500">{emp.cnic || '-'}</div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
+                          {formatPKR(emp.basic_salary)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono">
+                          {obAmt > 0 ? (
+                            <div>
+                              <span
+                                className={`font-bold ${
+                                  obType === 'Cr' ? 'text-amber-700' : 'text-sky-700'
+                                }`}
+                              >
+                                {formatPKR(obAmt)}
+                              </span>
+                              <div className="text-[10px] text-slate-500">
+                                {obType === 'Cr' ? 'Credit (Due)' : 'Debit (Adv)'}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-slate-400">Rs 0</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          {emp.linked_account_id ? (
+                            <div>
+                              <div className="font-mono font-bold text-[11px] text-indigo-700">
+                                {emp.account_master_code || emp.linked_account_code}
+                              </div>
+                              <div className="text-[11px] text-slate-600 truncate max-w-[165px]" title={emp.account_master_name || emp.linked_account_name}>
+                                {emp.account_master_name || emp.linked_account_name}
+                              </div>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => openSetAccountModal(emp)}
+                              className="px-2 py-1 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-semibold text-[11px] cursor-pointer"
+                            >
+                              + Set Account
+                            </button>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-[11px]">
+                          <div
+                            className={`font-bold ${
+                              ledgerBal > 0 ? 'text-rose-700' : ledgerBal < 0 ? 'text-sky-700' : 'text-emerald-700'
                             }`}
                           >
-                            {emp.employment_status === 'Active' ? 'Deactivate' : 'Activate'}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                            {formatPKR(Math.abs(ledgerBal))}
+                            {ledgerBal > 0 ? ' Due' : ledgerBal < 0 ? ' Adv' : ''}
+                          </div>
+                          {(Number(emp.outstanding_advance) > 0 || Number(emp.outstanding_loan) > 0) && (
+                            <div className="text-[10px] text-slate-500">
+                              Adv: {formatPKR(emp.outstanding_advance)} | Loan: {formatPKR(emp.outstanding_loan)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-center">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              emp.employment_status === 'Active'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {emp.employment_status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <div className="flex items-center justify-end gap-1 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => openSetAccountModal(emp)}
+                              className="px-2 py-1 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 font-semibold flex items-center gap-1 cursor-pointer"
+                              title="Set GL Account & Opening Balance"
+                            >
+                              <Link2 className="w-3.5 h-3.5" />
+                              <span>Set Account</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openPayDueModal(emp)}
+                              className="px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold flex items-center gap-1 cursor-pointer"
+                              title="Pay Employee Opening / Account Due (Syncs Cash Book)"
+                            >
+                              <Banknote className="w-3.5 h-3.5" />
+                              <span>Pay Due</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEmployeeLedger(emp.id)}
+                              className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold flex items-center gap-1 cursor-pointer"
+                              title="View Employee Financial Ledger"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>Ledger</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditEmployeeModal(emp)}
+                              className="px-2 py-1 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleEmployeeStatus(emp)}
+                              className={`px-2 py-1 rounded font-semibold cursor-pointer ${
+                                emp.employment_status === 'Active'
+                                  ? 'bg-rose-50 hover:bg-rose-100 text-rose-700'
+                                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700'
+                              }`}
+                            >
+                              {emp.employment_status === 'Active' ? 'Deactivate' : 'Activate'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {employees.length === 0 && (
                     <tr>
-                      <td colSpan={9} className="py-10 text-center text-slate-400">
+                      <td colSpan={10} className="py-10 text-center text-slate-400">
                         No employees found matching your filter criteria.
                       </td>
                     </tr>
@@ -1447,7 +1643,7 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
                         : `Register New Employee — Auto ID: ${nextEmployeeCode}`}
                     </h2>
                     <p className="text-[11px] text-slate-500">
-                      Complete employee personal, employment, salary, bank, and emergency contact details
+                      Complete employee personal, employment, salary, opening balance, linked GL account, and bank details
                     </p>
                   </div>
                   <button
@@ -1594,7 +1790,82 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
                         <option value="Inactive">Inactive</option>
                       </select>
                     </div>
+                  </div>
 
+                  {/* Opening Balance & Account Link Section */}
+                  <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-3.5 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div className="font-bold text-amber-900 flex items-center gap-1.5">
+                        <Link2 className="w-4 h-4 text-amber-700" />
+                        <span>Opening Balance & Chart of Accounts Link</span>
+                      </div>
+                      <span className="text-[10px] text-amber-800 font-medium">
+                        Syncs with Employee Ledger & Cash Book
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">Opening Balance (PKR)</label>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={empForm.opening_balance}
+                          onChange={(e) => setEmpForm({ ...empForm, opening_balance: e.target.value })}
+                          placeholder="e.g. 400000"
+                          className="w-full px-3 py-1.5 rounded-lg bg-white border border-amber-300 font-mono font-bold text-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">Opening Balance Type</label>
+                        <select
+                          value={empForm.opening_balance_type}
+                          onChange={(e) => setEmpForm({ ...empForm, opening_balance_type: e.target.value })}
+                          className="w-full px-3 py-1.5 rounded-lg bg-white border border-amber-300 font-semibold"
+                        >
+                          <option value="Credit">Credit — Payable / Due on Store</option>
+                          <option value="Debit">Debit — Advance / Recoverable</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">Set Account Mode</label>
+                        <select
+                          value={empForm.account_mode}
+                          onChange={(e) => setEmpForm({ ...empForm, account_mode: e.target.value })}
+                          className="w-full px-3 py-1.5 rounded-lg bg-white border border-amber-300 font-semibold"
+                        >
+                          {editingEmployee && (
+                            <option value="keep">
+                              Keep Current ({editingEmployee.linked_account_code || 'Unlinked'})
+                            </option>
+                          )}
+                          <option value="auto">Auto-Create Dedicated Account (under LIA-2030)</option>
+                          <option value="existing">Link Existing Chart of Accounts Head</option>
+                          <option value="none">No Linked GL Account</option>
+                        </select>
+                      </div>
+                    </div>
+                    {empForm.account_mode === 'existing' && (
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">Select Existing GL Account *</label>
+                        <select
+                          required
+                          value={empForm.linked_account_id}
+                          onChange={(e) => setEmpForm({ ...empForm, linked_account_id: e.target.value })}
+                          className="w-full px-3 py-1.5 rounded-lg bg-white border border-amber-300 font-semibold"
+                        >
+                          <option value="">-- Select Account Head --</option>
+                          {linkableAccounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.account_code} — {acc.account_name} ({acc.account_group})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
                       <label className="block font-bold text-slate-700 mb-1">Bank Name</label>
                       <input
@@ -1689,11 +1960,298 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
             </div>
           )}
 
+          {/* Set Account & Opening Balance Modal */}
+          {setAccountEmployee && (
+            <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full p-5 space-y-4">
+                <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">
+                      Set Account & Opening Balance — {setAccountEmployee.full_name} ({setAccountEmployee.employee_code})
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      Link a Chart of Accounts payable head and configure opening balance due
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSetAccountEmployee(null)}
+                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-500"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <form onSubmit={handleSaveSetAccount} className="space-y-3 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Opening Balance (PKR)</label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={setAccountForm.opening_balance}
+                        onChange={(e) => setSetAccountForm({ ...setAccountForm, opening_balance: e.target.value })}
+                        placeholder="e.g. 400000"
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono font-bold text-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Balance Type</label>
+                      <select
+                        value={setAccountForm.opening_balance_type}
+                        onChange={(e) =>
+                          setSetAccountForm({
+                            ...setAccountForm,
+                            opening_balance_type: e.target.value === 'Debit' ? 'Debit' : 'Credit',
+                          })
+                        }
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 font-semibold"
+                      >
+                        <option value="Credit">Credit — Payable / Due on Store</option>
+                        <option value="Debit">Debit — Advance / Recoverable</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1.5">Account Assignment</label>
+                    <div className="space-y-2">
+                      <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="account_mode"
+                          checked={setAccountForm.account_mode === 'auto'}
+                          onChange={() => setSetAccountForm({ ...setAccountForm, account_mode: 'auto' })}
+                          className="mt-0.5"
+                        />
+                        <div>
+                          <div className="font-bold text-slate-900">
+                            Auto-Create Dedicated Sub-Account (Recommended)
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Creates a personal Liability account under LIA-2030. Payments in Cash Book to this account automatically update this employee&apos;s ledger.
+                          </div>
+                        </div>
+                      </label>
+
+                      <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="account_mode"
+                          checked={setAccountForm.account_mode === 'existing'}
+                          onChange={() => setSetAccountForm({ ...setAccountForm, account_mode: 'existing' })}
+                          className="mt-0.5"
+                        />
+                        <div className="flex-1">
+                          <div className="font-bold text-slate-900">Link Existing Chart of Accounts Head</div>
+                          <div className="text-[11px] text-slate-500">
+                            Link LIA-2030 (Staff Salary Payable) or any Liability/Expense account you created manually.
+                          </div>
+                        </div>
+                      </label>
+
+                      <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="account_mode"
+                          checked={setAccountForm.account_mode === 'none'}
+                          onChange={() => setSetAccountForm({ ...setAccountForm, account_mode: 'none' })}
+                          className="mt-0.5"
+                        />
+                        <div>
+                          <div className="font-bold text-slate-900">Unlink Account</div>
+                          <div className="text-[11px] text-slate-500">
+                            Track opening balance in Employee Financial Ledger only (uses LIA-2030 as fallback).
+                          </div>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+
+                  {setAccountForm.account_mode === 'existing' && (
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Select Existing Account *</label>
+                      <select
+                        required
+                        value={setAccountForm.linked_account_id}
+                        onChange={(e) => setSetAccountForm({ ...setAccountForm, linked_account_id: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 font-semibold"
+                      >
+                        <option value="">-- Select Account Head --</option>
+                        {linkableAccounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.account_code} — {acc.account_name} ({acc.account_group})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => setSetAccountEmployee(null)}
+                      className="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingSetAccount}
+                      className="px-5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold cursor-pointer"
+                    >
+                      {savingSetAccount ? 'Saving...' : 'Save Account & Opening Balance'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* Pay Employee Due / Opening Balance Modal */}
+          {payDueEmployee && (
+            <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full p-5 space-y-4">
+                <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">
+                      Pay Employee Due — {payDueEmployee.full_name} ({payDueEmployee.employee_code})
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      Pays against {payDueEmployee.linked_account_code ? `${payDueEmployee.linked_account_code} (${payDueEmployee.linked_account_name})` : 'LIA-2030 (Staff Salary Payable)'} & auto-posts to Cash Book
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPayDueEmployee(null)}
+                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-500"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs">
+                  <div>
+                    <div className="text-[11px] text-slate-500">Opening Balance</div>
+                    <div className="font-mono font-bold text-slate-900">
+                      {formatPKR(payDueEmployee.opening_balance)} ({payDueEmployee.opening_balance_type === 'Debit' ? 'Dr' : 'Cr'})
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-500">Current Net Ledger Due</div>
+                    <div className="font-mono font-bold text-rose-700">
+                      {formatPKR(Math.abs(Number(payDueEmployee.ledger_balance || 0)))}{' '}
+                      {Number(payDueEmployee.ledger_balance || 0) >= 0 ? 'Payable' : 'Advance'}
+                    </div>
+                  </div>
+                </div>
+
+                <form onSubmit={handleSubmitPayDue} className="space-y-3 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Payment Amount (PKR) *</label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="1"
+                        required
+                        value={payDueForm.payment_amount}
+                        onChange={(e) => setPayDueForm({ ...payDueForm, payment_amount: e.target.value })}
+                        placeholder="e.g. 200000"
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono font-bold text-emerald-700"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Payment Date *</label>
+                      <input
+                        type="date"
+                        required
+                        value={payDueForm.payment_date}
+                        onChange={(e) => setPayDueForm({ ...payDueForm, payment_date: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Payment Mode</label>
+                      <select
+                        value={payDueForm.payment_mode}
+                        onChange={(e) => setPayDueForm({ ...payDueForm, payment_mode: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                      >
+                        <option value="Cash">Cash</option>
+                        <option value="Bank">Bank Transfer</option>
+                        <option value="Cheque">Cheque</option>
+                        <option value="Online">Online</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Pay From (Cash / Bank Account) *</label>
+                      <select
+                        required
+                        value={payDueForm.financial_account_id}
+                        onChange={(e) => setPayDueForm({ ...payDueForm, financial_account_id: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                      >
+                        <option value="">-- Select Cash/Bank --</option>
+                        {financialAccounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.account_code} — {acc.account_name} ({formatPKR(acc.current_balance)})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Reference / Slip No</label>
+                      <input
+                        type="text"
+                        value={payDueForm.reference_number}
+                        onChange={(e) => setPayDueForm({ ...payDueForm, reference_number: e.target.value })}
+                        placeholder="Optional voucher / bank ref"
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Remarks / Narration</label>
+                      <input
+                        type="text"
+                        value={payDueForm.remarks}
+                        onChange={(e) => setPayDueForm({ ...payDueForm, remarks: e.target.value })}
+                        placeholder="e.g. Paid Rs 200,000 towards salary due"
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => setPayDueEmployee(null)}
+                      className="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingPayDue}
+                      className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold cursor-pointer"
+                    >
+                      {savingPayDue ? 'Posting Payment...' : 'Post Payment & Update Cash Book'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
           {/* Employee Financial Ledger Modal */}
           {ledgerEmployeeDetail && (
             <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
               <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-4xl w-full p-5 max-h-[90vh] overflow-y-auto space-y-4">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
                   <div>
                     <h2 className="text-sm font-bold text-slate-900">
                       Employee Financial Ledger — {ledgerEmployeeDetail.employee?.full_name} (
@@ -1704,13 +2262,95 @@ export const PayrollHRWorkspace: React.FC<PayrollHRWorkspaceProps> = ({
                       Salary: {formatPKR(ledgerEmployeeDetail.employee?.basic_salary)}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setLedgerEmployeeDetail(null)}
-                    className="p-1 rounded-lg hover:bg-slate-100 text-slate-500"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openSetAccountModal(ledgerEmployeeDetail.employee)}
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Set Account / OB</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openPayDueModal({
+                          ...ledgerEmployeeDetail.employee,
+                          ledger_balance: ledgerEmployeeDetail.ledger_balance,
+                        })
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Banknote className="w-3.5 h-3.5" />
+                      <span>Pay Due</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLedgerEmployeeDetail(null)}
+                      className="p-1 rounded-lg hover:bg-slate-100 text-slate-500"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                    <div className="text-[11px] text-slate-500 font-semibold">Opening Balance</div>
+                    <div className="font-mono font-bold text-slate-900 mt-0.5">
+                      {formatPKR(ledgerEmployeeDetail.employee?.opening_balance)}
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      {ledgerEmployeeDetail.employee?.opening_balance_type === 'Debit'
+                        ? 'Debit (Advance)'
+                        : 'Credit (Due on Store)'}
+                    </div>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                    <div className="text-[11px] text-slate-500 font-semibold">Linked GL Account</div>
+                    <div className="font-mono font-bold text-indigo-700 mt-0.5 truncate">
+                      {ledgerEmployeeDetail.linked_account?.account_code ||
+                        ledgerEmployeeDetail.employee?.linked_account_code ||
+                        'Unlinked (LIA-2030)'}
+                    </div>
+                    <div className="text-[10px] text-slate-500 truncate">
+                      {ledgerEmployeeDetail.linked_account?.account_name ||
+                        ledgerEmployeeDetail.employee?.linked_account_name ||
+                        'Default Staff Salary Payable'}
+                    </div>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                    <div className="text-[11px] text-slate-500 font-semibold">Total Paid / Disbursed (Dr)</div>
+                    <div className="font-mono font-bold text-rose-700 mt-0.5">
+                      {formatPKR(
+                        (ledgerEmployeeDetail.ledger || []).reduce(
+                          (s: number, r: any) => s + (Number(r.debit_amount) || 0),
+                          0
+                        )
+                      )}
+                    </div>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                    <div className="text-[11px] text-slate-500 font-semibold">Net Closing Balance</div>
+                    <div
+                      className={`font-mono font-bold mt-0.5 ${
+                        Number(ledgerEmployeeDetail.ledger_balance || 0) > 0
+                          ? 'text-amber-700'
+                          : Number(ledgerEmployeeDetail.ledger_balance || 0) < 0
+                          ? 'text-sky-700'
+                          : 'text-emerald-700'
+                      }`}
+                    >
+                      {formatPKR(Math.abs(Number(ledgerEmployeeDetail.ledger_balance || 0)))}
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      {Number(ledgerEmployeeDetail.ledger_balance || 0) > 0
+                        ? 'Payable Due to Employee'
+                        : Number(ledgerEmployeeDetail.ledger_balance || 0) < 0
+                        ? 'Advance / Overpaid'
+                        : 'Settled (Zero Balance)'}
+                    </div>
+                  </div>
                 </div>
 
                 <div className="overflow-x-auto">

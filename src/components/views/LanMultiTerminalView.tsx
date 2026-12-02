@@ -23,6 +23,7 @@ import {
 import { offlineSyncManager, SyncState } from '../../services/offlineSyncManager';
 import { offlineStorage, OfflineSyncItem } from '../../services/offlineStorage';
 import { formatAppDate } from '../../utils/formatters';
+import { useAuth } from '../../context/AuthContext';
 
 interface RegisteredTerminal {
   device_id: string;
@@ -54,6 +55,7 @@ interface SyncLogEntry {
 }
 
 export const LanMultiTerminalView: React.FC = () => {
+  const { isSuperAdmin } = useAuth();
   const [syncState, setSyncState] = useState<SyncState>(offlineSyncManager.getState());
   const [terminals, setTerminals] = useState<RegisteredTerminal[]>([]);
   const [auditLogs, setAuditLogs] = useState<SyncLogEntry[]>([]);
@@ -103,8 +105,8 @@ export const LanMultiTerminalView: React.FC = () => {
   const fetchTerminalsAndLogs = async () => {
     try {
       const [termRes, logRes] = await Promise.all([
-        fetch('/api/sync/terminals'),
-        fetch('/api/sync/audit-logs?limit=30'),
+        fetch('/api/sync/terminals', { credentials: 'include' }),
+        fetch('/api/sync/audit-logs?limit=30', { credentials: 'include' }),
       ]);
 
       if (termRes.ok) {
@@ -131,6 +133,7 @@ export const LanMultiTerminalView: React.FC = () => {
       const res = await fetch('/api/sync/register-terminal', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           device_id: syncState.deviceId,
           device_name: window.navigator.userAgent.slice(0, 30),
@@ -151,6 +154,10 @@ export const LanMultiTerminalView: React.FC = () => {
   };
 
   const handleTriggerSync = async () => {
+    if (!isSuperAdmin) {
+      setError('Super Admin access is required to trigger Manual Sync.');
+      return;
+    }
     setManualSyncing(true);
     setError(null);
     try {
@@ -194,11 +201,12 @@ export const LanMultiTerminalView: React.FC = () => {
           <button
             type="button"
             onClick={handleTriggerSync}
-            disabled={manualSyncing}
-            className="flex-1 md:flex-initial px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm transition disabled:opacity-50 cursor-pointer"
+            disabled={!isSuperAdmin || manualSyncing}
+            title={isSuperAdmin ? 'Run Manual Sync' : 'Super Admin permission required for Manual Sync'}
+            className="flex-1 md:flex-initial px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm transition disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
           >
             <RefreshCw className={`w-4 h-4 ${manualSyncing ? 'animate-spin' : ''}`} />
-            {manualSyncing ? 'Syncing...' : 'Sync Now'}
+            {manualSyncing ? 'Syncing...' : isSuperAdmin ? 'Sync Now' : 'Sync (Super Admin Only)'}
           </button>
           <button
             type="button"

@@ -27,8 +27,11 @@ import {
   ShieldAlert,
   ArrowDownRight,
   ArrowUpRight,
+  BookOpen,
+  Phone,
 } from 'lucide-react';
 import { api } from '../../services/api';
+import { offlineStorage } from '../../services/offlineStorage';
 import { useAuth } from '../../context/AuthContext';
 import {
   CashBookTransactionType,
@@ -48,12 +51,14 @@ import {
 import { executePrintElement } from '../../utils/printEngine';
 import { normalizeWhatsAppNumber } from '../../utils/whatsapp';
 import {
-  buildReportPdfFilename,
+  buildCashbookVoucherPdfFilename,
   generatePdfFromPrintElement,
   sharePdfFileViaWhatsApp,
+  triggerPdfDownload,
 } from '../../utils/whatsappPdfShare';
 
 interface CashBookModuleViewProps {
+  isActive?: boolean;
   onNavigateToCustomerLedger?: (customerId: number) => void;
   onNavigateToSupplierLedger?: (supplierId: number) => void;
 }
@@ -84,9 +89,25 @@ function parseAmountNumber(val: string): number {
   return Number.isFinite(num) && num > 0 ? Math.round(num * 100) / 100 : 0;
 }
 
+function resolvePartyLedgerType(
+  accountGroup?: string | null,
+  txType?: string | null,
+  cat?: string | null
+): 'customer' | 'supplier' | null {
+  const grp = String(accountGroup || '').trim();
+  if (grp === 'Customer' || grp === 'Customers') return 'customer';
+  if (grp === 'Supplier' || grp === 'Suppliers') return 'supplier';
+  if (grp === 'Customer & Supplier') {
+    if (txType === 'Payment' || cat === 'supplier_payment') return 'supplier';
+    return 'customer';
+  }
+  return null;
+}
+
 export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
-  onNavigateToCustomerLedger: _onNavigateToCustomerLedger,
-  onNavigateToSupplierLedger: _onNavigateToSupplierLedger,
+  isActive = true,
+  onNavigateToCustomerLedger,
+  onNavigateToSupplierLedger,
 }) => {
   const { user, isSuperAdmin } = useAuth();
   const isAdmin = isSuperAdmin || user?.role === 'Super Admin' || user?.role === 'Administrator';
@@ -167,7 +188,13 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
   const [lastSavedVoucher, setLastSavedVoucher] = useState<any | null>(null);
   const [whatsAppModalVoucher, setWhatsAppModalVoucher] = useState<any | null>(null);
   const [whatsAppPhone, setWhatsAppPhone] = useState<string>('');
+  const [whatsAppPhoneError, setWhatsAppPhoneError] = useState<string | null>(null);
+  const [whatsAppRegisteredPhone, setWhatsAppRegisteredPhone] = useState<string>('');
+  const [whatsAppSending, setWhatsAppSending] = useState<boolean>(false);
+  const [savingPdf, setSavingPdf] = useState<boolean>(false);
   const [selectedAuditLogSnapshot, setSelectedAuditLogSnapshot] = useState<CashBookAuditLog | null>(null);
+  const [selectedRegisterVoucherId, setSelectedRegisterVoucherId] = useState<number | null>(null);
+  const ledgerNavLockRef = useRef<number>(0);
 
   useEffect(() => {
     if (!successMsg) return;
@@ -297,8 +324,9 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
     fetchAuditLogs();
   }, [fetchSummaryAndBreakdown, fetchVouchers, fetchAuditLogs]);
 
-  // Keyboard shortcut: F2 to Save/Post, Ctrl+N for New
+  // Keyboard shortcut: F2 to Save/Post, Ctrl+N for New (active only when Cashbook is visible)
   useEffect(() => {
+    if (!isActive) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'F2') {
         e.preventDefault();
@@ -407,6 +435,94 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
   // Selected Account Objects
   const selectedHeadAccount =
     (accountsData?.allAccounts || []).find((a) => a.id === headAccountId) || null;
+  const selectedHeadPartyType = selectedHeadAccount
+    ? resolvePartyLedgerType(selectedHeadAccount.account_group, transactionType, category)
+    : null;
+
+  const filteredRegisterAccount =
+    filterAccount !== 'all'
+      ? (accountsData?.allAccounts || []).find((a) => String(a.id) === String(filterAccount)) || null
+      : null;
+  const filteredRegisterPartyType = filteredRegisterAccount
+    ? resolvePartyLedgerType(filteredRegisterAccount.account_group, filterType, filterCategory)
+    : null;
+
+  const selectedRegisterVoucher =
+    selectedRegisterVoucherId !== null
+      ? vouchers.find((v) => v.id === selectedRegisterVoucherId) || null
+      : null;
+  const selectedRegisterVoucherAccount = selectedRegisterVoucher
+    ? (accountsData?.allAccounts || []).find((a) => a.id === selectedRegisterVoucher.head_account_id) ||
+      null
+    : null;
+  const selectedRegisterVoucherPartyType = selectedRegisterVoucher
+    ? resolvePartyLedgerType(
+        selectedRegisterVoucher.head_group || selectedRegisterVoucherAccount?.account_group,
+        selectedRegisterVoucher.transaction_type,
+        selectedRegisterVoucher.category
+      )
+    : null;
+
+  const activePartyForLedger = useMemo(() => {
+    if (selectedHeadAccount && selectedHeadPartyType) {
+      return {
+        id: Number(selectedHeadAccount.id),
+        name: String(selectedHeadAccount.account_name || ''),
+        partyType: selectedHeadPartyType,
+      };
+    }
+    if (selectedRegisterVoucher && selectedRegisterVoucherPartyType) {
+      return {
+        id: Number(selectedRegisterVoucher.head_account_id),
+        name: String(selectedRegisterVoucher.head_account_name || ''),
+        partyType: selectedRegisterVoucherPartyType,
+      };
+    }
+    if (filteredRegisterAccount && filteredRegisterPartyType) {
+      return {
+        id: Number(filteredRegisterAccount.id),
+        name: String(filteredRegisterAccount.account_name || ''),
+        partyType: filteredRegisterPartyType,
+      };
+    }
+    return null;
+  }, [
+    selectedHeadAccount,
+    selectedHeadPartyType,
+    selectedRegisterVoucher,
+    selectedRegisterVoucherPartyType,
+    filteredRegisterAccount,
+    filteredRegisterPartyType,
+  ]);
+
+  const handleOpenPartyLedger = useCallback(
+    (
+      accountId?: number | null,
+      accountGroup?: string | null,
+      txType?: string | null,
+      cat?: string | null
+    ) => {
+      const idNum = Number(accountId || 0);
+      if (!idNum) return;
+      const partyType = resolvePartyLedgerType(accountGroup, txType, cat);
+      if (!partyType) return;
+
+      const now = Date.now();
+      if (now - ledgerNavLockRef.current < 650) {
+        return;
+      }
+      ledgerNavLockRef.current = now;
+      setIsHeadSearchOpen(false);
+
+      if (partyType === 'customer') {
+        onNavigateToCustomerLedger?.(idNum);
+      } else {
+        onNavigateToSupplierLedger?.(idNum);
+      }
+    },
+    [onNavigateToCustomerLedger, onNavigateToSupplierLedger]
+  );
+
   const selectedCashBankAccount =
     (accountsData?.allAccounts || []).find((a) => a.id === cashBankAccountId) ||
     accountsData?.defaultCashAccount ||
@@ -738,48 +854,138 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
     );
   };
 
+  const resolveVoucherPartyName = useCallback(
+    (v: any): string => {
+      if (!v) return 'Party';
+      return (
+        String(
+          v.head_account_name ||
+            v.head_name ||
+            v.payer_name ||
+            v.payee_name ||
+            selectedHeadAccount?.account_name ||
+            ''
+        ).trim() || 'Party'
+      );
+    },
+    [selectedHeadAccount]
+  );
+
+  const resolveVoucherPartyPhone = useCallback(
+    (v: any): string => {
+      if (!v) return '';
+      const direct = String(
+        v.head_phone || v.party_phone || v.phone || v.mobile || v.whatsapp_number || ''
+      ).trim();
+      if (direct) return direct;
+
+      const allAccs = accountsData?.allAccounts || [];
+      const matched = allAccs.find(
+        (a: any) =>
+          (v.head_account_id && Number(a.id) === Number(v.head_account_id)) ||
+          (v.head_account_code &&
+            String(a.account_code || '').toLowerCase() ===
+              String(v.head_account_code).toLowerCase()) ||
+          (v.head_account_name &&
+            String(a.account_name || '').toLowerCase() ===
+              String(v.head_account_name).toLowerCase())
+      );
+      return String(
+        matched?.phone || (matched as any)?.mobile || (matched as any)?.whatsapp_number || ''
+      ).trim();
+    },
+    [accountsData]
+  );
+
+  const resolveVoucherPartyPhoneAsync = useCallback(
+    async (v: any): Promise<string> => {
+      const syncPhone = resolveVoucherPartyPhone(v);
+      if (normalizeWhatsAppNumber(syncPhone)) return syncPhone;
+
+      const headId = Number(v?.head_account_id || 0);
+      if (headId > 0) {
+        try {
+          const localAccounts = await offlineStorage.getAll<any>('accounts');
+          const matched = localAccounts.find((a) => Number(a?.id) === headId);
+          const phone = String(
+            matched?.phone || matched?.mobile || matched?.whatsapp_number || ''
+          ).trim();
+          if (phone) return phone;
+        } catch {
+          // ignore IndexedDB lookup failure
+        }
+      }
+      return syncPhone;
+    },
+    [resolveVoucherPartyPhone]
+  );
+
   // Execute Print from Preview Modal
-  const handleExecutePrintNow = (overrideFormat?: 'a5' | '80mm') => {
+  const handleExecutePrintNow = (
+    overrideFormat?: 'a5' | '80mm',
+    overrideDocType?: 'receipt' | 'payment'
+  ) => {
     if (!printVoucher) return;
     const activeFmt = overrideFormat || printFormat;
+    const activeDocType = overrideDocType || printDocType;
     if (overrideFormat && overrideFormat !== printFormat) {
       setPrintFormat(overrideFormat);
     }
-    const docPrefix = printDocType === 'receipt' ? 'Receipt_Voucher' : 'Payment_Voucher';
+    if (overrideDocType && overrideDocType !== printDocType) {
+      setPrintDocType(overrideDocType);
+    }
+    const pdfBaseTitle = buildCashbookVoucherPdfFilename(
+      printVoucher.voucher_number || voucherNumber,
+      resolveVoucherPartyName(printVoucher)
+    ).replace(/\.pdf$/i, '');
     setTimeout(() => {
       executePrintElement(printableElementRef.current, {
-        title: `${docPrefix}_${printVoucher.voucher_number || voucherNumber}`,
+        title: pdfBaseTitle,
         paperSize: activeFmt,
         profileId: activeFmt === '80mm' ? 'thermal-80mm' : 'a5-voucher',
         margin: activeFmt === '80mm' ? 'none' : 'compact',
         copies: 1,
         showPageNumbers: false,
       });
-    }, 60);
+    }, 80);
   };
 
-  // WhatsApp Share Modal (also mounts printable voucher layout for real PDF generation)
-  const handleOpenWhatsApp = (v: any) => {
+  // Direct Save/Download Voucher PDF with automatic filename: Voucher_[VoucherNumber]_[PartyName].pdf
+  const handleDownloadVoucherPdf = async () => {
+    if (!printVoucher || !printableElementRef.current) return;
+    const filename = buildCashbookVoucherPdfFilename(
+      printVoucher.voucher_number || voucherNumber,
+      resolveVoucherPartyName(printVoucher)
+    );
+    try {
+      setSavingPdf(true);
+      const { blob } = await generatePdfFromPrintElement(printableElementRef.current, {
+        filename,
+        paperSize: printFormat === '80mm' ? '80mm' : 'a5',
+        orientation: 'portrait',
+      });
+      triggerPdfDownload(blob, filename);
+    } catch {
+      // fallback to print dialog with standardized title
+      handleExecutePrintNow();
+    } finally {
+      setSavingPdf(false);
+    }
+  };
+
+  const executeCashBookWhatsAppSend = async (v: any, normalizedPhone: string) => {
     const isRec = Number(v?.receipt_amount || 0) > 0 || v?.transaction_type === 'Receipt';
-    setPrintDocType(isRec ? 'receipt' : 'payment');
-    setPrintVoucher(v);
-    setWhatsAppModalVoucher(v);
-    const head = (accountsData?.allAccounts || []).find((a) => a.id === v.head_account_id);
-    setWhatsAppPhone(head?.phone || '');
-  };
-
-  const handleSendWhatsApp = async () => {
-    if (!whatsAppModalVoucher) return;
-    const v = whatsAppModalVoucher;
-    const normalizedPhone = normalizeWhatsAppNumber(whatsAppPhone);
+    const vNo = v?.voucher_number || voucherNumber || '0';
+    const partyName = resolveVoucherPartyName(v);
+    const filename = buildCashbookVoucherPdfFilename(vNo, partyName);
 
     const message =
       `*ABRAR MEDICAL STORE*\n` +
-      `*Cash Book Voucher #${v.voucher_number}*\n` +
+      `*${isRec ? 'Receipt Voucher' : 'Payment Voucher'} #${vNo}*\n` +
       `--------------------------------\n` +
       `Date: ${formatAppDate(v.voucher_date)}\n` +
-      `Type: ${v.transaction_type} (${v.category.replace(/_/g, ' ').toUpperCase()})\n` +
-      `Account: ${v.head_account_name}\n` +
+      `Type: ${v.transaction_type} (${String(v.category || '').replace(/_/g, ' ').toUpperCase()})\n` +
+      `Party / Account: ${partyName}\n` +
       `Cash/Bank: ${v.cash_bank_account_name}\n` +
       `Amount: ${formatPKR(v.net_amount)}\n` +
       (v.narration ? `Details: ${v.narration}\n` : '') +
@@ -788,29 +994,74 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
       `Abrar Medical Store, Main Bazar`;
 
     try {
-      const filename = buildReportPdfFilename(
-        `Cash_Voucher_${v.voucher_number}`,
-        v.voucher_date
+      setWhatsAppSending(true);
+      // Ensure printableElementRef is mounted for the selected voucher before PDF capture
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => setTimeout(resolve, 60))
       );
       if (printableElementRef.current) {
         const { file, blob } = await generatePdfFromPrintElement(printableElementRef.current, {
           filename,
-          paperSize: 'a4',
+          paperSize: printFormat === '80mm' ? '80mm' : 'a5',
           orientation: 'portrait',
         });
         await sharePdfFileViaWhatsApp({
           file,
           blob,
           filename,
-          title: `Cash Book Voucher #${v.voucher_number}`,
+          title: `Voucher #${vNo} - ${partyName}`,
           message,
           normalizedPhone,
         });
       }
     } catch {
       // ignore error
+    } finally {
+      setWhatsAppSending(false);
     }
+  };
+
+  // Smart WhatsApp Number Detection with Manual Entry (never overwrites registered party phone)
+  const handleOpenWhatsApp = async (v: any, forceManualPrompt = false) => {
+    const isRec = Number(v?.receipt_amount || 0) > 0 || v?.transaction_type === 'Receipt';
+    setPrintDocType(isRec ? 'receipt' : 'payment');
+    setPrintVoucher(v);
+
+    const regPhone = await resolveVoucherPartyPhoneAsync(v);
+    const normalizedReg = normalizeWhatsAppNumber(regPhone);
+
+    if (normalizedReg && !forceManualPrompt) {
+      setWhatsAppModalVoucher(null);
+      await executeCashBookWhatsAppSend(v, normalizedReg);
+      return;
+    }
+
+    setWhatsAppRegisteredPhone(regPhone);
+    setWhatsAppPhone(forceManualPrompt ? '' : regPhone || '');
+    setWhatsAppPhoneError(
+      !forceManualPrompt && regPhone && !normalizedReg
+        ? `Registered number "${regPhone}" is invalid. Please enter a valid mobile number (e.g. 03001234567).`
+        : null
+    );
+    setWhatsAppModalVoucher(v);
+  };
+
+  const handleSendWhatsApp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!whatsAppModalVoucher) return;
+    const v = whatsAppModalVoucher;
+    const normalizedPhone = normalizeWhatsAppNumber(whatsAppPhone);
+
+    if (!normalizedPhone) {
+      setWhatsAppPhoneError(
+        'Please enter a valid mobile number (e.g. 03001234567 or 923001234567).'
+      );
+      return;
+    }
+
+    setWhatsAppPhoneError(null);
     setWhatsAppModalVoucher(null);
+    await executeCashBookWhatsAppSend(v, normalizedPhone);
   };
 
   // Export Register to Excel
@@ -839,6 +1090,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
 
   return (
     <div className="space-y-4">
+      <div className={isPrintPreviewOpen ? 'space-y-4 print:hidden' : 'space-y-4'}>
       {/* ================= 1. TOP HEADER & SUMMARY KPI STRIP ================= */}
       <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1086,13 +1338,33 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
 
           {/* 2. Fast Searchable Account Name Dropdown */}
           <div className="md:col-span-5 relative" ref={headSearchRef}>
-            <label className="block text-[10px] font-bold uppercase text-slate-600 mb-1 flex items-center justify-between">
+            <label className="block text-[10px] font-bold uppercase text-slate-600 mb-1 flex items-center justify-between gap-2">
               <span>Account Name (Search Customer / Supplier / Expense / Bank) *</span>
-              {selectedHeadAccount && (
-                <span className="font-mono text-[9px] px-1.5 py-0.2 rounded bg-slate-100 text-slate-600">
-                  {selectedHeadAccount.account_code}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {selectedHeadAccount && (
+                  <span className="font-mono text-[9px] px-1.5 py-0.2 rounded bg-slate-100 text-slate-600">
+                    {selectedHeadAccount.account_code}
+                  </span>
+                )}
+                {selectedHeadAccount && selectedHeadPartyType && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleOpenPartyLedger(
+                        selectedHeadAccount.id,
+                        selectedHeadAccount.account_group,
+                        transactionType,
+                        category
+                      )
+                    }
+                    className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px] normal-case inline-flex items-center gap-1 cursor-pointer shadow-2xs transition-colors"
+                    title={`Open ${selectedHeadPartyType === 'customer' ? 'Customer' : 'Supplier'} Ledger for ${selectedHeadAccount.account_name} (or double-click name)`}
+                  >
+                    <BookOpen className="w-3 h-3" />
+                    Open Ledger
+                  </button>
+                )}
+              </div>
             </label>
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
@@ -1105,6 +1377,16 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                     setHeadAccountSearch(selectedHeadAccount.account_name);
                   }
                 }}
+                onDoubleClick={() => {
+                  if (selectedHeadAccount && selectedHeadPartyType) {
+                    handleOpenPartyLedger(
+                      selectedHeadAccount.id,
+                      selectedHeadAccount.account_group,
+                      transactionType,
+                      category
+                    );
+                  }
+                }}
                 onChange={(e) => {
                   setHeadAccountSearch(e.target.value);
                   setIsHeadSearchOpen(true);
@@ -1112,6 +1394,11 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                     setHeadAccountId(0);
                   }
                 }}
+                title={
+                  selectedHeadAccount && selectedHeadPartyType
+                    ? 'Double-click to open Customer/Supplier Ledger'
+                    : undefined
+                }
                 placeholder="Type name (e.g. walk-in, rafiq), code (e.g. Cus-001) or group..."
                 className="w-full pl-9 pr-8 py-2 rounded-xl border border-slate-300 font-bold text-slate-900 placeholder:text-slate-400 focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
               />
@@ -1298,12 +1585,52 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
         {/* Live Balance Preview Strip */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
           {/* Head Account Balance */}
-          <div className="flex items-center justify-between text-xs">
-            <div>
-              <span className="font-bold text-slate-700">Account: </span>
-              <span className="font-black text-slate-900">
-                {selectedHeadAccount?.account_name || 'No account selected'}
-              </span>
+          <div className="flex items-center justify-between text-xs gap-2">
+            <div className="min-w-0 flex items-center gap-2 flex-wrap">
+              <div>
+                <span className="font-bold text-slate-700">Account: </span>
+                <span
+                  onDoubleClick={() => {
+                    if (selectedHeadAccount && selectedHeadPartyType) {
+                      handleOpenPartyLedger(
+                        selectedHeadAccount.id,
+                        selectedHeadAccount.account_group,
+                        transactionType,
+                        category
+                      );
+                    }
+                  }}
+                  className={`font-black text-slate-900 ${
+                    selectedHeadAccount && selectedHeadPartyType
+                      ? 'cursor-pointer hover:text-indigo-700 hover:underline decoration-indigo-400 underline-offset-2'
+                      : ''
+                  }`}
+                  title={
+                    selectedHeadAccount && selectedHeadPartyType
+                      ? 'Double-click to open complete ledger'
+                      : undefined
+                  }
+                >
+                  {selectedHeadAccount?.account_name || 'No account selected'}
+                </span>
+              </div>
+              {selectedHeadAccount && selectedHeadPartyType && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleOpenPartyLedger(
+                      selectedHeadAccount.id,
+                      selectedHeadAccount.account_group,
+                      transactionType,
+                      category
+                    )
+                  }
+                  className="px-2 py-0.5 rounded-md bg-indigo-50 hover:bg-indigo-600 text-indigo-700 hover:text-white border border-indigo-200 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                >
+                  <BookOpen className="w-3 h-3" />
+                  Open Ledger
+                </button>
+              )}
             </div>
             <div className="flex items-center gap-3 font-mono">
               <div>
@@ -1545,14 +1872,32 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                 </select>
               </div>
 
-              <button
-                type="button"
-                onClick={handleExportExcel}
-                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Export Excel
-              </button>
+              <div className="flex items-center gap-2">
+                {activePartyForLedger && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleOpenPartyLedger(
+                        activePartyForLedger.id,
+                        activePartyForLedger.partyType === 'customer' ? 'Customer' : 'Supplier'
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors"
+                    title={`Open complete ${activePartyForLedger.partyType === 'customer' ? 'Customer' : 'Supplier'} Ledger for ${activePartyForLedger.name}`}
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    Open Ledger ({activePartyForLedger.name})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleExportExcel}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export Excel
+                </button>
+              </div>
             </div>
 
             {/* Vouchers Table */}
@@ -1594,11 +1939,26 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                       if (v.transaction_type === 'Contra') badgeColor = 'bg-purple-100 text-purple-800 border-purple-200';
                       if (v.transaction_type === 'Capital') badgeColor = 'bg-blue-100 text-blue-800 border-blue-200';
 
+                      const rowAcc = (accountsData?.allAccounts || []).find(
+                        (a) => a.id === v.head_account_id
+                      );
+                      const rowPartyType = resolvePartyLedgerType(
+                        v.head_group || rowAcc?.account_group,
+                        v.transaction_type,
+                        v.category
+                      );
+                      const isRowSelected = v.id === selectedRegisterVoucherId;
+
                       return (
                         <tr
                           key={v.id}
-                          className={`border-b border-slate-100 hover:bg-slate-50 transition-colors ${
-                            v.id === editingVoucherId ? 'bg-amber-50/70 font-semibold' : ''
+                          onClick={() => setSelectedRegisterVoucherId(v.id)}
+                          className={`border-b border-slate-100 hover:bg-slate-50 transition-colors cursor-pointer ${
+                            v.id === editingVoucherId
+                              ? 'bg-amber-50/70 font-semibold'
+                              : isRowSelected
+                              ? 'bg-indigo-50/70 ring-1 ring-inset ring-indigo-200'
+                              : ''
                           }`}
                         >
                           <td className="px-3 py-2 font-mono font-black text-slate-900">
@@ -1610,8 +1970,34 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                               {v.transaction_type}
                             </span>
                           </td>
-                          <td className="px-3 py-2">
-                            <div className="font-bold text-slate-900">{v.head_account_name}</div>
+                          <td
+                            className="px-3 py-2"
+                            onDoubleClick={(e) => {
+                              if (rowPartyType && v.head_account_id) {
+                                e.stopPropagation();
+                                handleOpenPartyLedger(
+                                  v.head_account_id,
+                                  v.head_group || rowAcc?.account_group,
+                                  v.transaction_type,
+                                  v.category
+                                );
+                              }
+                            }}
+                            title={
+                              rowPartyType
+                                ? 'Double-click to open Customer/Supplier Ledger'
+                                : undefined
+                            }
+                          >
+                            <div
+                              className={`font-bold ${
+                                rowPartyType
+                                  ? 'text-slate-900 hover:text-indigo-700 hover:underline decoration-indigo-300 underline-offset-2'
+                                  : 'text-slate-900'
+                              }`}
+                            >
+                              {v.head_account_name}
+                            </div>
                             <div className="text-[10px] text-slate-500 font-mono">
                               {v.head_account_code}
                               {v.head_group && ` • ${v.head_group}`}
@@ -1689,15 +2075,31 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                                     </button>
                                   )}
 
-                                  {/* WhatsApp Share */}
+                                  {/* WhatsApp Share (auto-detects registered number + allows manual different number) */}
                                   <button
                                     type="button"
-                                    onClick={() => handleOpenWhatsApp(v)}
-                                    className="px-1.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[10px] cursor-pointer"
-                                    title="Share on WhatsApp"
+                                    disabled={whatsAppSending}
+                                    onClick={() => void handleOpenWhatsApp(v, false)}
+                                    className="px-1.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[10px] cursor-pointer disabled:opacity-50"
+                                    title={
+                                      normalizeWhatsAppNumber(resolveVoucherPartyPhone(v))
+                                        ? `Send on WhatsApp (${resolveVoucherPartyPhone(v)})`
+                                        : 'Send on WhatsApp'
+                                    }
                                   >
                                     <Share2 className="w-3 h-3" />
                                   </button>
+                                  {normalizeWhatsAppNumber(resolveVoucherPartyPhone(v)) && (
+                                    <button
+                                      type="button"
+                                      disabled={whatsAppSending}
+                                      onClick={() => void handleOpenWhatsApp(v, true)}
+                                      className="p-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-bold text-[10px] cursor-pointer disabled:opacity-50"
+                                      title={`Use a different WhatsApp number (Registered: ${resolveVoucherPartyPhone(v)})`}
+                                    >
+                                      <Phone className="w-3 h-3" />
+                                    </button>
+                                  )}
 
                                   {/* Admin-Only Delete Button */}
                                   {isAdmin && (
@@ -1849,8 +2251,31 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                       <tr key={r.id} className="border-b border-slate-100 hover:bg-slate-50">
                         <td className="px-3 py-2 font-mono font-bold text-slate-900">#{r.voucher_number}</td>
                         <td className="px-3 py-2 font-mono">{formatAppDate(r.voucher_date)}</td>
-                        <td className="px-3 py-2 font-bold text-slate-900">
-                          {r.payer_name}
+                        <td
+                          className="px-3 py-2 font-bold text-slate-900"
+                          onDoubleClick={() => {
+                            const partyType = resolvePartyLedgerType(r.account_group, 'Receipt', 'customer_receipt');
+                            if (partyType && r.head_account_id) {
+                              handleOpenPartyLedger(r.head_account_id, r.account_group, 'Receipt', 'customer_receipt');
+                            }
+                          }}
+                          title={
+                            resolvePartyLedgerType(r.account_group, 'Receipt', 'customer_receipt') &&
+                            r.head_account_id
+                              ? 'Double-click to open Customer Ledger'
+                              : undefined
+                          }
+                        >
+                          <span
+                            className={
+                              resolvePartyLedgerType(r.account_group, 'Receipt', 'customer_receipt') &&
+                              r.head_account_id
+                                ? 'cursor-pointer hover:text-indigo-700 hover:underline decoration-indigo-300 underline-offset-2'
+                                : ''
+                            }
+                          >
+                            {r.payer_name}
+                          </span>
                           <span className="ml-1 text-[10px] text-slate-500 font-normal">({r.payer_code})</span>
                         </td>
                         <td className="px-3 py-2 font-mono text-slate-600">{r.phone || '—'}</td>
@@ -1925,8 +2350,31 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                       <tr key={r.id} className="border-b border-slate-100 hover:bg-slate-50">
                         <td className="px-3 py-2 font-mono font-bold text-slate-900">#{r.voucher_number}</td>
                         <td className="px-3 py-2 font-mono">{formatAppDate(r.voucher_date)}</td>
-                        <td className="px-3 py-2 font-bold text-slate-900">
-                          {r.payee_name}
+                        <td
+                          className="px-3 py-2 font-bold text-slate-900"
+                          onDoubleClick={() => {
+                            const partyType = resolvePartyLedgerType(r.account_group, 'Payment', r.category);
+                            if (partyType && r.head_account_id) {
+                              handleOpenPartyLedger(r.head_account_id, r.account_group, 'Payment', r.category);
+                            }
+                          }}
+                          title={
+                            resolvePartyLedgerType(r.account_group, 'Payment', r.category) &&
+                            r.head_account_id
+                              ? 'Double-click to open Supplier Ledger'
+                              : undefined
+                          }
+                        >
+                          <span
+                            className={
+                              resolvePartyLedgerType(r.account_group, 'Payment', r.category) &&
+                              r.head_account_id
+                                ? 'cursor-pointer hover:text-indigo-700 hover:underline decoration-indigo-300 underline-offset-2'
+                                : ''
+                            }
+                          >
+                            {r.payee_name}
+                          </span>
                           <span className="ml-1 text-[10px] text-slate-500 font-normal">({r.payee_code})</span>
                         </td>
                         <td className="px-3 py-2">
@@ -2251,6 +2699,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
           </div>
         )}
       </div>
+      </div>
 
       {/* ================= MODAL: VIEW / REOPEN SAVED VOUCHER ================= */}
       {viewVoucher && (
@@ -2386,12 +2835,24 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleOpenWhatsApp(viewVoucher.voucher)}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 cursor-pointer"
+                  disabled={whatsAppSending}
+                  onClick={() => void handleOpenWhatsApp(viewVoucher.voucher, false)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
                 >
                   <Share2 className="w-3.5 h-3.5" />
                   WhatsApp
                 </button>
+                {normalizeWhatsAppNumber(resolveVoucherPartyPhone(viewVoucher.voucher)) && (
+                  <button
+                    type="button"
+                    disabled={whatsAppSending}
+                    onClick={() => void handleOpenWhatsApp(viewVoucher.voucher, true)}
+                    className="px-2 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    title={`Send to a different WhatsApp number (Registered: ${resolveVoucherPartyPhone(viewVoucher.voucher)})`}
+                  >
+                    <Phone className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
 
               <button
@@ -2517,12 +2978,21 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
 
       {/* ================= MODAL: WHATSAPP SHARE ================= */}
       {whatsAppModalVoucher && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-sm p-5 text-xs space-y-4">
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 print:hidden"
+          onClick={() => setWhatsAppModalVoucher(null)}
+        >
+          <form
+            onSubmit={handleSendWhatsApp}
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-sm p-5 text-xs space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <h3 className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
                 <Share2 className="w-4 h-4 text-emerald-600" />
-                Share Voucher via WhatsApp
+                {normalizeWhatsAppNumber(whatsAppRegisteredPhone)
+                  ? 'Send to Different WhatsApp Number'
+                  : 'Enter WhatsApp Mobile Number'}
               </h3>
               <button
                 type="button"
@@ -2533,19 +3003,44 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
               </button>
             </div>
 
+            {normalizeWhatsAppNumber(whatsAppRegisteredPhone) ? (
+              <div className="p-2 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 text-[11px]">
+                Registered number:{' '}
+                <strong className="font-mono text-slate-900">{whatsAppRegisteredPhone}</strong> (will
+                remain unchanged)
+              </div>
+            ) : !whatsAppPhoneError ? (
+              <p className="text-[11px] text-slate-600">
+                No mobile number is registered for{' '}
+                <strong>{resolveVoucherPartyName(whatsAppModalVoucher)}</strong>. Enter a mobile
+                number below to share this voucher PDF.
+              </p>
+            ) : null}
+
+            {whatsAppPhoneError && (
+              <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-medium">
+                {whatsAppPhoneError}
+              </div>
+            )}
+
             <div>
               <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
-                Recipient WhatsApp Phone Number
+                Recipient WhatsApp Mobile Number
               </label>
               <input
                 type="text"
+                autoFocus
+                required
                 value={whatsAppPhone}
-                onChange={(e) => setWhatsAppPhone(e.target.value)}
+                onChange={(e) => {
+                  setWhatsAppPhone(e.target.value);
+                  if (whatsAppPhoneError) setWhatsAppPhoneError(null);
+                }}
                 placeholder="03001234567"
                 className="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono text-sm"
               />
               <span className="text-[10px] text-slate-400 mt-1 block">
-                Format: 03001234567 or 923001234567
+                Formatted: <strong className="font-mono text-slate-600">{normalizeWhatsAppNumber(whatsAppPhone) || '923xxxxxxxxx'}</strong> • Will not overwrite party record
               </span>
             </div>
 
@@ -2565,15 +3060,15 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                 Cancel
               </button>
               <button
-                type="button"
-                onClick={handleSendWhatsApp}
-                className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                type="submit"
+                disabled={whatsAppSending}
+                className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
               >
                 <Share2 className="w-3.5 h-3.5" />
-                Send on WhatsApp
+                {whatsAppSending ? 'Sending...' : 'Send'}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 
@@ -2686,8 +3181,8 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
             ref={printableElementRef}
             className={
               printFormat === '80mm'
-                ? 'thermal-receipt thermal-80mm bg-white text-black font-sans p-2.5 w-[76mm] max-w-[76mm] mx-auto border border-black'
-                : 'bg-white text-black font-sans p-5 w-[136mm] max-w-[136mm] mx-auto border-2 border-black'
+                ? 'thermal-receipt thermal-80mm bg-white text-black font-sans p-2.5 w-[80mm] max-w-[80mm] mx-auto border border-black print:border-0 print:m-0'
+                : 'bg-white text-black font-sans p-5 w-[136mm] max-w-[136mm] mx-auto border-2 border-black print:shadow-none print:m-0'
             }
             style={{ color: '#000000', backgroundColor: '#ffffff' }}
           >
@@ -2924,36 +3419,14 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
         }
 
         return (
-          <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
-            {/* Ensure native browser Ctrl+P hides all navigation, menus, and buttons */}
-            <style>{`
-              @media print {
-                body * {
-                  visibility: hidden !important;
-                }
-                #ams-cashbook-print-preview-area,
-                #ams-cashbook-print-preview-area * {
-                  visibility: visible !important;
-                }
-                #ams-cashbook-print-preview-area {
-                  position: absolute !important;
-                  left: 0 !important;
-                  top: 0 !important;
-                  width: 100% !important;
-                  margin: 0 !important;
-                  padding: 0 !important;
-                  background: #ffffff !important;
-                  box-shadow: none !important;
-                }
-                .no-print {
-                  display: none !important;
-                }
-              }
-            `}</style>
-
-            <div className="bg-white rounded-2xl border border-slate-300 shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[94vh]">
+          <div
+            className={`print-modal-container fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto print:static print:bg-white print:p-0 print:m-0 print:overflow-visible ${
+              printFormat === '80mm' ? 'print:block print:justify-start print:items-start' : ''
+            }`}
+          >
+            <div className="bg-white rounded-2xl border border-slate-300 shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[94vh] print:shadow-none print:border-0 print:rounded-none print:max-w-none print:max-h-none print:overflow-visible">
               {/* Top Controls Toolbar (Hidden in Print Mode) */}
-              <div className="no-print bg-slate-900 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800">
+              <div className="no-print print:hidden bg-slate-900 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800">
                 <div className="flex items-center gap-2">
                   <Printer className="w-4 h-4 text-emerald-400" />
                   <div>
@@ -3025,7 +3498,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
               </div>
 
               {/* Sub-toolbar: Reprint Saved Vouchers Selector & Direct Print Actions */}
-              <div className="no-print bg-slate-100 px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="no-print print:hidden bg-slate-100 px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 flex-1 min-w-[240px]">
                   <span className="font-bold text-slate-700 whitespace-nowrap">Reprint Saved Voucher:</span>
                   <select
@@ -3059,10 +3532,46 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      setPrintDocType('receipt');
-                      setTimeout(() => handleExecutePrintNow(), 30);
-                    }}
+                    disabled={savingPdf}
+                    onClick={() => void handleDownloadVoucherPdf()}
+                    title={`Save PDF as: ${buildCashbookVoucherPdfFilename(vNo, partyName)}`}
+                    className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {savingPdf ? 'Saving PDF...' : 'Save PDF'}
+                  </button>
+
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={whatsAppSending}
+                      onClick={() => void handleOpenWhatsApp(printVoucher, false)}
+                      title={
+                        normalizeWhatsAppNumber(resolveVoucherPartyPhone(printVoucher))
+                          ? `Send on WhatsApp (${resolveVoucherPartyPhone(printVoucher)})`
+                          : 'Send on WhatsApp'
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      {whatsAppSending ? 'Sending...' : 'WhatsApp'}
+                    </button>
+                    {normalizeWhatsAppNumber(resolveVoucherPartyPhone(printVoucher)) && (
+                      <button
+                        type="button"
+                        disabled={whatsAppSending}
+                        onClick={() => void handleOpenWhatsApp(printVoucher, true)}
+                        title={`Send to a different WhatsApp number (Registered: ${resolveVoucherPartyPhone(printVoucher)})`}
+                        className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 cursor-pointer disabled:opacity-50"
+                      >
+                        <Phone className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleExecutePrintNow(undefined, 'receipt')}
                     className={`px-3.5 py-1.5 rounded-lg font-black flex items-center gap-1.5 cursor-pointer transition-colors ${
                       isReceiptDoc
                         ? 'bg-slate-900 hover:bg-slate-800 text-white shadow-xs'
@@ -3075,10 +3584,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      setPrintDocType('payment');
-                      setTimeout(() => handleExecutePrintNow(), 30);
-                    }}
+                    onClick={() => handleExecutePrintNow(undefined, 'payment')}
                     className={`px-3.5 py-1.5 rounded-lg font-black flex items-center gap-1.5 cursor-pointer transition-colors ${
                       !isReceiptDoc
                         ? 'bg-slate-900 hover:bg-slate-800 text-white shadow-xs'
@@ -3094,15 +3600,15 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
               {/* Document Canvas Preview Area */}
               <div
                 id="ams-cashbook-print-preview-area"
-                className="flex-1 overflow-y-auto p-6 bg-slate-200/70 flex justify-center items-start"
+                className="flex-1 overflow-y-auto p-6 bg-slate-200/70 flex justify-center items-start print:p-0 print:m-0 print:bg-white print:overflow-visible print:block"
               >
-                <div className="shadow-xl bg-white">{voucherElement}</div>
+                <div className="shadow-xl bg-white print:shadow-none">{voucherElement}</div>
               </div>
 
               {/* Bottom Modal Bar (Hidden in Print Mode) */}
-              <div className="no-print bg-white px-4 py-3 border-t border-slate-200 flex items-center justify-between text-xs">
+              <div className="no-print print:hidden bg-white px-4 py-3 border-t border-slate-200 flex items-center justify-between text-xs">
                 <span className="text-slate-500 font-medium">
-                  Format: <strong>{printFormat === '80mm' ? '80mm Thermal Printer' : 'A5 Paper (148 × 210 mm)'}</strong> • Document: <strong>{isReceiptDoc ? 'Receipt Voucher' : 'Payment Voucher'}</strong>
+                  Format: <strong>{printFormat === '80mm' ? '80mm Thermal Printer' : 'A5 Paper (148 × 210 mm)'}</strong> • Document: <strong>{isReceiptDoc ? 'Receipt Voucher' : 'Payment Voucher'}</strong> • PDF: <strong className="font-mono text-slate-700">{buildCashbookVoucherPdfFilename(vNo, partyName)}</strong>
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -3111,6 +3617,15 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                     className="px-4 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
                   >
                     Close Preview
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingPdf}
+                    onClick={() => void handleDownloadVoucherPdf()}
+                    className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-sm disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {savingPdf ? 'Saving...' : 'Save PDF'}
                   </button>
                   <button
                     type="button"

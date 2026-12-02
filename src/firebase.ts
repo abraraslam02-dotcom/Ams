@@ -73,6 +73,17 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function isFirestoreQuotaOrOfflineError(error: unknown): boolean {
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    msg.includes('quota limit exceeded') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('client is offline') ||
+    msg.includes('failed to get document because the client is offline')
+  );
+}
+
 export function buildFirestoreErrorInfo(
   error: unknown,
   operationType: OperationType,
@@ -95,7 +106,11 @@ export function buildFirestoreErrorInfo(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  if (isFirestoreQuotaOrOfflineError(error)) {
+    console.warn('Firestore Notice (Local SQLite Primary Active):', errInfo.error);
+  } else {
+    console.error('Firestore Error: ', JSON.stringify(errInfo));
+  }
   return errInfo;
 }
 

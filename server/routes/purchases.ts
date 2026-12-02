@@ -12,6 +12,10 @@ import {
   generateTemporaryHeldInvoiceNumber,
 } from '../services/invoiceSequenceService.ts';
 import { recordBatchStockMovement } from '../services/fifoAndOfferEngine.ts';
+import {
+  syncPurchaseInvoiceGiftItems,
+  reversePurchaseInvoiceGiftItems,
+} from './enhancements.ts';
 import { getEnrichedVariants, type EnrichedVariantRecord } from '../services/itemVariantService.ts';
 import { assertPeriodOpen } from '../utils/periodLock.ts';
 import {
@@ -1919,10 +1923,20 @@ purchasesRouter.get('/:id', (req: Request, res: Response) => {
         .all(purchase.journal_entry_id);
     }
 
+    let giftItems: unknown[] = [];
+    try {
+      giftItems = db
+        .prepare('SELECT * FROM gift_item_records WHERE purchase_id = ? ORDER BY id ASC')
+        .all(id);
+    } catch {
+      giftItems = [];
+    }
+
     return res.json({
       success: true,
       purchase,
       items: enrichedItems,
+      gift_items: giftItems,
       journalEntry,
       journalLines,
     });
@@ -3258,9 +3272,13 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
       // Recalculate all touched account balances
       touchedAccounts.forEach((accId) => recalculateAccountBalance(accId));
     }
+
+    // Automatically record and update free-of-cost gift stock for any gift_items attached to this purchase invoice
+    syncPurchaseInvoiceGiftItems(purchaseId, payload, String(payload.created_by || 'Super Admin'));
   } else {
-    // Held or draft invoices must NEVER create or retain any journal entry
+    // Held or draft invoices must NEVER create or retain any journal entry or gift stock
     cleanupPurchaseJournalEntries(purchaseId, { includeEditReversalAdjustments: true });
+    reversePurchaseInvoiceGiftItems(purchaseId);
   }
 
   return purchaseId;
@@ -3367,6 +3385,9 @@ export function reverseExistingPurchase(
       );
     }
   }
+
+  // Reverse any gift items received against this purchase invoice to prevent duplicate stock entries on edit/cancel
+  reversePurchaseInvoiceGiftItems(purchaseId);
 
   // Remove previous batch stock movement logs recorded for this purchase invoice when editing
   if (mode === 'edit') {

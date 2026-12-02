@@ -28,6 +28,7 @@ import {
   type FirestoreErrorInfo,
 } from '../firebase';
 import { authFetch } from '../services/api';
+import { useAuth } from './AuthContext';
 
 export interface CloudSyncCheckpointNote {
   id: string;
@@ -180,6 +181,7 @@ function trimTrailingDot(msg: string): string {
 }
 
 export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { isSuperAdmin } = useAuth();
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
@@ -368,6 +370,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const signInWithGoogle = useCallback(async () => {
+    if (!isSuperAdmin) {
+      setLastActionNotice({
+        type: 'error',
+        message: 'Super Admin access is required to connect or synchronize with Firebase Cloud.',
+      });
+      return;
+    }
     setIsSigningIn(true);
     setLastFirestoreError(null);
     setLastActionNotice(null);
@@ -393,7 +402,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } finally {
       setIsSigningIn(false);
     }
-  }, []);
+  }, [isSuperAdmin]);
 
   const signOutFirebase = useCallback(async () => {
     await signOut(auth);
@@ -404,13 +413,21 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   /**
-   * OPTION 1: Upload Local Business Data to Firebase (Strictly Manual)
-   * Exports all business transactions (Sales, Purchases, Accounts, Ledgers, Inventory, Vouchers)
-   * from Local SQLite and uploads them in checksum-verified batches to Firebase Firestore.
+   * OPTION 1: Upload Local Business Data to Firebase (Strictly Manual, Super Admin ONLY)
+   * Compares existing cloud batches against Local SQLite before uploading so newer/missing
+   * cloud records cannot be overwritten by an empty or older local snapshot.
    */
   const uploadLocalBusinessDataToFirebase = useCallback(async (): Promise<boolean> => {
     setLastFirestoreError(null);
     setLastActionNotice(null);
+
+    if (!isSuperAdmin) {
+      setLastActionNotice({
+        type: 'error',
+        message: 'Access Denied: Only Super Admin can trigger Manual Cloud Sync.',
+      });
+      return false;
+    }
 
     if (!firebaseUser) {
       setLastActionNotice({
@@ -468,6 +485,77 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setConnectionStatus('connected');
       setConnectionMessage(null);
 
+      // 2b. Compare existing Firebase Cloud batches against Local SQLite BEFORE writing/deleting anything
+      setSyncProgress({
+        active: true,
+        operation: 'upload',
+        percent: 14,
+        currentStep: 0,
+        totalSteps: Math.max(1, batches.length),
+        currentTable: 'Comparing Local SQLite vs Cloud Records...',
+        message: 'Checking Firebase Cloud for newer or missing records before uploading...',
+      });
+
+      const existingBatchesQuery = query(
+        collection(db, 'stores', storeId, 'syncBatches'),
+        where('ownerUid', '==', firebaseUser.uid)
+      );
+      const existingBatchesSnap = await getDocs(existingBatchesQuery);
+      if (!existingBatchesSnap.empty) {
+        const remoteBatches = existingBatchesSnap.docs
+          .map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              batchId: docSnap.id,
+              tableName: String(d.tableName || ''),
+              batchIndex: Number(d.batchIndex || 0),
+              recordCount: Number(d.recordCount || 0),
+              recordsPayload: String(d.recordsPayload || '[]'),
+              checksum: String(d.checksum || ''),
+            };
+          })
+          .sort((a, b) => a.batchIndex - b.batchIndex);
+
+        const compareRes = await authFetch('/api/system/firebase-sync/compare', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ batches: remoteBatches }),
+        });
+        const compareData = await compareRes.json().catch(() => ({}));
+        if (!compareRes.ok || !compareData.safeToUpload) {
+          const blockMsg = String(
+            compareData.message ||
+              compareData.error ||
+              'Upload paused because Cloud contains newer or missing local records.'
+          );
+          await authFetch('/api/system/firebase-sync/record-result', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              operation: 'upload',
+              status: 'Failed',
+              message: blockMsg,
+              errorDetails: blockMsg,
+            }),
+          }).catch(() => {});
+          await refreshLocalSyncStatus();
+          setSyncProgress({
+            active: false,
+            operation: null,
+            percent: 0,
+            currentStep: 0,
+            totalSteps: 0,
+            currentTable: '',
+            message: '',
+          });
+          setLastActionNotice({
+            type: 'error',
+            message: blockMsg,
+          });
+          return false;
+        }
+      }
+
       // 3. Upload each batch document sequentially (resumable, bounded size, verified checksum)
       const uploadedBatchIds = new Set<string>();
       const totalBatchCount = Math.max(1, batches.length);
@@ -516,13 +604,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
 
-      // 4. Remove any obsolete batch documents from older sync sessions that are no longer part of the current snapshot
+      // 4. Only after ALL current batches succeed, remove obsolete batch IDs from previous sessions
       try {
-        const existingBatchesQuery = query(
-          collection(db, 'stores', storeId, 'syncBatches'),
-          where('ownerUid', '==', firebaseUser.uid)
-        );
-        const existingBatchesSnap = await getDocs(existingBatchesQuery);
         for (const existingDoc of existingBatchesSnap.docs) {
           if (!uploadedBatchIds.has(existingDoc.id)) {
             await deleteDoc(doc(db, 'stores', storeId, 'syncBatches', existingDoc.id));
@@ -619,17 +702,25 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
       return false;
     }
-  }, [ensureWorkspaceForManualSync, fetchManualSyncNotes, firebaseUser, refreshLocalSyncStatus]);
+  }, [ensureWorkspaceForManualSync, fetchManualSyncNotes, firebaseUser, isSuperAdmin, refreshLocalSyncStatus]);
 
   /**
-   * OPTION 2: Restore Business Data from Firebase (Strictly Manual)
+   * OPTION 2: Restore Business Data from Firebase (Strictly Manual, Super Admin ONLY)
    * Downloads all business transaction batches from Firebase Firestore, creates an automatic
    * local SQLite pre-restore safety backup, and atomically merges records without duplicating
-   * invoices or overwriting newer local transactions.
+   * invoices or overwriting newer or conflicting local transactions.
    */
   const restoreBusinessDataFromFirebase = useCallback(async (): Promise<boolean> => {
     setLastFirestoreError(null);
     setLastActionNotice(null);
+
+    if (!isSuperAdmin) {
+      setLastActionNotice({
+        type: 'error',
+        message: 'Access Denied: Only Super Admin can restore business data from Firebase.',
+      });
+      return false;
+    }
 
     if (!firebaseUser) {
       setLastActionNotice({
@@ -726,9 +817,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         message: String(restoreData.message || 'Restore from Firebase completed successfully.'),
       });
 
+      const conflictsDetected = Number(restoreData.conflictsDetected || 0);
       setLastActionNotice({
-        type: 'success',
-        message: String(restoreData.message || 'Restore from Firebase completed successfully.'),
+        type: conflictsDetected > 0 ? 'info' : 'success',
+        message:
+          conflictsDetected > 0
+            ? `${String(restoreData.message || 'Restore completed.')} ${conflictsDetected} conflicting record(s) were preserved in Sync Conflicts without deleting either version.`
+            : String(restoreData.message || 'Restore from Firebase completed successfully.'),
       });
       return true;
     } catch (error) {
@@ -750,9 +845,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
       return false;
     }
-  }, [ensureWorkspaceForManualSync, fetchManualSyncNotes, firebaseUser, refreshLocalSyncStatus]);
+  }, [ensureWorkspaceForManualSync, fetchManualSyncNotes, firebaseUser, isSuperAdmin, refreshLocalSyncStatus]);
 
   const clearSyncErrors = useCallback(async () => {
+    if (!isSuperAdmin) return;
     try {
       await authFetch('/api/system/firebase-sync/clear-errors', {
         method: 'POST',
@@ -766,7 +862,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch {
       // ignore
     }
-  }, [refreshLocalSyncStatus]);
+  }, [isSuperAdmin, refreshLocalSyncStatus]);
 
   const createSyncCheckpointNote = useCallback(
     async (input: { title: string; note: string; recordCount: number }) => {

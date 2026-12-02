@@ -507,7 +507,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
               </span>
             </div>
             <p className="text-[11px] text-slate-300 mt-0.5">
-              Local-First Architecture — All modules save locally immediately and synchronize incrementally when Online.
+              Local-First Architecture — All modules save locally immediately and synchronize strictly on Super Admin Manual Sync.
             </p>
           </div>
         </div>
@@ -766,7 +766,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
                   <div>
                     <div className="font-extrabold text-slate-900 text-sm">ONLINE MODE</div>
                     <div className="text-[11px] text-slate-600">
-                      Local-First Saving + Automatic Incremental Cloud Sync
+                      Local-First Saving + Super Admin Manual Cloud Sync
                     </div>
                   </div>
                 </div>

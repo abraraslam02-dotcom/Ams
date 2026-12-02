@@ -44,6 +44,18 @@ const WORKSTATION_AUTHORIZED_KEY = 'ams_workstation_authorized_v2';
 const DEVICE_ID_KEY = 'ams_registered_device_id';
 const DEVICE_NAME_KEY = 'ams_registered_device_name';
 
+function isOfflineNetworkError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const msg = String((err as any)?.message || '');
+  return (
+    msg === 'NON_JSON_HTML_RESPONSE' ||
+    msg.includes('Failed to fetch') ||
+    msg.includes('NetworkError') ||
+    msg.includes('Load failed') ||
+    msg.includes('ERR_INTERNET_DISCONNECTED')
+  );
+}
+
 function isNonPostedInvoiceStatus(status: unknown): boolean {
   const s = String(status ?? '').trim().toLowerCase();
   return (
@@ -1362,10 +1374,7 @@ export const api = {
             const loc =
               localById.get(Number(srvItem.id)) ||
               localByCode.get(String(srvItem.item_code || '').toLowerCase());
-            if (
-              loc &&
-              (loc.sync_status === 'pending' || loc.sync_status === 'syncing' || loc.sync_status === 'failed')
-            ) {
+            if (loc && isUnsyncedRecordStatus(loc.sync_status)) {
               return loc;
             }
             const merged = {
@@ -1381,9 +1390,7 @@ export const api = {
           let mergedExtraCount = 0;
           const qLower = String(params?.q || '').trim().toLowerCase();
           for (const loc of existingLocal) {
-            const isUnsynced =
-              loc?.sync_status === 'pending' || loc?.sync_status === 'syncing' || loc?.sync_status === 'failed';
-            if (!isUnsynced) {
+            if (!isUnsyncedRecordStatus(loc?.sync_status)) {
               continue;
             }
             const locCode = String(loc?.item_code || '').toLowerCase();
@@ -1698,12 +1705,7 @@ export const api = {
         throw new Error(data.error);
       }
     } catch (err: any) {
-      if (
-        err?.message &&
-        !err.message.includes('Failed to fetch') &&
-        !err.message.includes('NetworkError') &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
-      ) {
+      if (!isOfflineNetworkError(err)) {
         throw err;
       }
     }
@@ -1758,12 +1760,7 @@ export const api = {
         throw new Error(data.error);
       }
     } catch (err: any) {
-      if (
-        err?.message &&
-        !err.message.includes('Failed to fetch') &&
-        !err.message.includes('NetworkError') &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
-      ) {
+      if (!isOfflineNetworkError(err)) {
         throw err;
       }
     }
@@ -1866,12 +1863,7 @@ export const api = {
         throw new Error(data.error);
       }
     } catch (err: any) {
-      if (
-        err?.message &&
-        !err.message.includes('Failed to fetch') &&
-        !err.message.includes('NetworkError') &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
-      ) {
+      if (!isOfflineNetworkError(err)) {
         throw err;
       }
     }
@@ -2187,9 +2179,7 @@ export const api = {
             data.accounts.map((a: any) => Number(a?.id || 0)).filter((n: number) => n > 0)
           );
           for (const loc of existingLocal) {
-            const isUnsynced =
-              loc?.sync_status === 'pending' || loc?.sync_status === 'syncing' || loc?.sync_status === 'failed';
-            if (!isUnsynced) {
+            if (!isUnsyncedRecordStatus(loc?.sync_status)) {
               continue;
             }
             const code = String(loc?.account_code || '').toLowerCase();
@@ -2409,12 +2399,7 @@ export const api = {
         throw new Error(data.error);
       }
     } catch (err: any) {
-      if (
-        err?.message &&
-        !err.message.includes('Failed to fetch') &&
-        !err.message.includes('NetworkError') &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
-      ) {
+      if (!isOfflineNetworkError(err)) {
         throw err;
       }
     }
@@ -2457,12 +2442,7 @@ export const api = {
         throw new Error(data.error);
       }
     } catch (err: any) {
-      if (
-        err?.message &&
-        !err.message.includes('Failed to fetch') &&
-        !err.message.includes('NetworkError') &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
-      ) {
+      if (!isOfflineNetworkError(err)) {
         throw err;
       }
     }
@@ -2500,6 +2480,9 @@ export const api = {
       credit_limit: round2Local(account.credit_limit || 0),
       is_system_account: 0,
       status: account.status || 'Active',
+      sync_status: 'pending',
+      local_modified: true,
+      sync_error: null,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
@@ -2522,7 +2505,7 @@ export const api = {
       offline: true,
       account: localAcc,
       data: localAcc,
-      message: `Account ${localAcc.account_code} saved locally (Offline Mode). Will automatically synchronize when online.`,
+      message: `Account ${localAcc.account_code} saved locally (Offline Mode). Synchronization runs only on Super Admin Manual Sync.`,
     };
   },
 
@@ -2547,12 +2530,7 @@ export const api = {
         throw new Error(data.error);
       }
     } catch (err: any) {
-      if (
-        err?.message &&
-        !err.message.includes('Failed to fetch') &&
-        !err.message.includes('NetworkError') &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
-      ) {
+      if (!isOfflineNetworkError(err)) {
         throw err;
       }
     }
@@ -2563,6 +2541,9 @@ export const api = {
       ...account,
       id: Number(id),
       account_code: existing.account_code || account.account_code,
+      sync_status: 'pending',
+      local_modified: true,
+      sync_error: null,
       updated_at: new Date().toISOString(),
     };
     await offlineStorage.put('accounts', updatedAcc);
@@ -2583,7 +2564,7 @@ export const api = {
       offline: true,
       account: updatedAcc,
       data: updatedAcc,
-      message: 'Account updated locally (Offline Mode). Will automatically synchronize when online.',
+      message: 'Account updated locally (Offline Mode). Synchronization runs only on Super Admin Manual Sync.',
     };
   },
 
@@ -3294,7 +3275,7 @@ export const api = {
       offline: true,
       sync_status: offlineRes.purchase?.sync_status || 'local_saved',
       message:
-        'Purchase invoice saved offline in local database. Will automatically synchronize when online.',
+        'Purchase invoice saved offline in local database. Synchronization runs only on Super Admin Manual Sync.',
       purchase: {
         ...offlineRes.purchase,
         id: offlineRes.purchase?.id || offlineRes.client_tx_id,
@@ -3633,7 +3614,7 @@ export const api = {
         throw new Error(data.error);
       }
     } catch (err: any) {
-      if (err?.message && !err.message.includes('Failed to fetch') && !err.message.includes('NetworkError')) {
+      if (!isOfflineNetworkError(err)) {
         throw err;
       }
     }
@@ -3643,7 +3624,7 @@ export const api = {
       offline: true,
       return_number: offlineRes.return_number,
       purchaseReturn: offlineRes.purchaseReturn,
-      message: `Purchase Return ${offlineRes.return_number} saved locally (Offline Mode). Will automatically synchronize when online.`,
+      message: `Purchase Return ${offlineRes.return_number} saved locally (Offline Mode). Synchronization runs only on Super Admin Manual Sync.`,
     };
   },
 
@@ -4740,7 +4721,7 @@ export const api = {
         throw new Error(data.error);
       }
     } catch (err: any) {
-      if (err?.message && !err.message.includes('Failed to fetch') && !err.message.includes('NetworkError')) {
+      if (!isOfflineNetworkError(err)) {
         throw err;
       }
     }
@@ -4750,7 +4731,7 @@ export const api = {
       offline: true,
       return_number: offlineRes.return_number,
       saleReturn: offlineRes.saleReturn,
-      message: `Sales Return ${offlineRes.return_number} saved locally (Offline Mode). Will automatically synchronize when online.`,
+      message: `Sales Return ${offlineRes.return_number} saved locally (Offline Mode). Synchronization runs only on Super Admin Manual Sync.`,
     };
   },
 
@@ -5108,11 +5089,7 @@ export const api = {
         !err?.code &&
         !err?.locked &&
         err?.attemptsRemaining === undefined &&
-        (msg.includes('Failed to fetch') ||
-          msg.includes('NetworkError') ||
-          msg.includes('Load failed') ||
-          msg.includes('fetch') ||
-          (typeof navigator !== 'undefined' && !navigator.onLine));
+        (isOfflineNetworkError(err) || msg.includes('fetch'));
 
       if (!isNetworkOfflineError) {
         throw err;
@@ -6036,7 +6013,7 @@ export const api = {
         throw new Error(data.error);
       }
     } catch (err: any) {
-      if (err?.message && !err.message.includes('Failed to fetch') && !err.message.includes('NetworkError')) {
+      if (!isOfflineNetworkError(err)) {
         throw err;
       }
     }
@@ -6064,7 +6041,7 @@ export const api = {
       adjustment_no: adjNo,
       adjustment_id: Date.now(),
       journal_voucher_id: null,
-      message: `Stock adjustment ${adjNo} saved locally (Offline Mode). Will automatically synchronize when online.`,
+      message: `Stock adjustment ${adjNo} saved locally (Offline Mode). Synchronization runs only on Super Admin Manual Sync.`,
     };
   },
 
@@ -7982,6 +7959,33 @@ export const api = {
             client_tx_id: v.client_tx_id || `CB-${v.id}`,
           }));
           offlineStorage.bulkPut('cash_book', withTxId).catch(() => {});
+
+          const existingLocal = await offlineStorage.getAll<any>('cash_book').catch(() => []);
+          const seenTx = new Set<string>(
+            withTxId.map((v: any) => String(v.client_tx_id || '')).filter(Boolean)
+          );
+          const seenNums = new Set<string>(
+            withTxId.map((v: any) => String(v.voucher_number || '')).filter(Boolean)
+          );
+          for (const loc of existingLocal) {
+            if (!isUnsyncedRecordStatus(loc?.sync_status)) continue;
+            const txId = String(loc?.client_tx_id || '');
+            const vNum = String(loc?.voucher_number || '');
+            if ((txId && seenTx.has(txId)) || (vNum && seenNums.has(vNum))) continue;
+            if (params?.startDate && (loc.voucher_date || '') < params.startDate) continue;
+            if (params?.endDate && (loc.voucher_date || '') > params.endDate) continue;
+            if (params?.transactionType && params.transactionType !== 'all' && loc.transaction_type !== params.transactionType) continue;
+            if (params?.category && params.category !== 'all' && loc.transaction_category !== params.category) continue;
+            if (
+              params?.accountId &&
+              params.accountId !== 'all' &&
+              String(loc.head_account_id) !== String(params.accountId) &&
+              String(loc.cash_bank_account_id) !== String(params.accountId)
+            ) {
+              continue;
+            }
+            data.vouchers.unshift(loc);
+          }
         }
         return data;
       }
@@ -8085,7 +8089,7 @@ export const api = {
         throw new Error(data.error);
       }
     } catch (err: any) {
-      if (err?.message && !err.message.includes('Failed to fetch') && !err.message.includes('NetworkError')) {
+      if (!isOfflineNetworkError(err)) {
         throw err;
       }
       // Offline fallback
@@ -8096,7 +8100,7 @@ export const api = {
       success: true,
       offline: true,
       voucher: offlineRes.voucher,
-      message: `Voucher #${offlineRes.voucher_number} saved locally (Offline Mode). Will automatically synchronize when online.`,
+      message: `Voucher #${offlineRes.voucher_number} saved locally (Offline Mode). Synchronization runs only on Super Admin Manual Sync.`,
     };
   },
 
@@ -10473,9 +10477,1482 @@ export const api = {
       totals,
     };
   },
+
+  // =========================================================================
+  // TRADE OFFERS & GIFT ITEMS (ONLINE + OFFLINE)
+  // =========================================================================
+
+  async getTradeOffers(): Promise<any> {
+    try {
+      const res = await authFetch('/api/enhancements/offers');
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.success) {
+        await offlineStorage.setMeta('trade_offers_cache', {
+          offers: data.offers || [],
+          discount_stacking_rule: data.discount_stacking_rule || 'higher_only',
+          updated_at: new Date().toISOString(),
+        }).catch(() => {});
+        return data;
+      }
+    } catch {
+      // Offline fallback
+    }
+    const cached = await offlineStorage.getMeta('trade_offers_cache').catch(() => null);
+    const offers = Array.isArray(cached?.offers) ? cached.offers : [];
+    return {
+      success: true,
+      offline: true,
+      offers,
+      active_offers: offers.filter((o: any) => o.status !== 'Inactive'),
+      upcoming_offers: [],
+      expired_offers: [],
+      discount_stacking_rule: cached?.discount_stacking_rule || 'higher_only',
+    };
+  },
+
+  async saveTradeOffer(payload: Record<string, any>, editingId?: number | null): Promise<any> {
+    const clientTxId =
+      payload.client_tx_id ||
+      (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `OFFER-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+    const bodyPayload: Record<string, any> = { ...payload, client_tx_id: clientTxId };
+
+    const isOfflineMode =
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      offlineSyncManager.getState().operatingMode === 'OFFLINE';
+
+    if (!isOfflineMode) {
+      try {
+        const url = editingId
+          ? `/api/enhancements/offers/${editingId}`
+          : '/api/enhancements/offers';
+        const res = await authFetch(url, {
+          method: editingId ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = await parseJsonSafe(res);
+        if (res.ok && data?.success) {
+          return data;
+        }
+        if (res.status < 500) {
+          return data;
+        }
+      } catch {
+        // Fall through to offline queue
+      }
+    }
+
+    const cached = (await offlineStorage.getMeta('trade_offers_cache').catch(() => null)) || {
+      offers: [],
+      discount_stacking_rule: 'higher_only',
+    };
+    const existingOffers: any[] = Array.isArray(cached.offers) ? [...cached.offers] : [];
+    const localOffer = {
+      ...bodyPayload,
+      id: editingId || Date.now(),
+      offer_code: bodyPayload.offer_code || `OFF-LOC-${Date.now().toString().slice(-4)}`,
+      sync_status: 'local_saved',
+      updated_at: new Date().toISOString(),
+    };
+    if (editingId) {
+      const idx = existingOffers.findIndex((o) => Number(o.id) === Number(editingId));
+      if (idx >= 0) existingOffers[idx] = { ...existingOffers[idx], ...localOffer };
+      else existingOffers.unshift(localOffer);
+    } else {
+      existingOffers.unshift(localOffer);
+    }
+    await offlineStorage.setMeta('trade_offers_cache', {
+      ...cached,
+      offers: existingOffers,
+      updated_at: new Date().toISOString(),
+    });
+    await offlineStorage.enqueueSync({
+      client_tx_id: clientTxId,
+      device_id: offlineSyncManager.getState().deviceId,
+      action: 'SAVE_TRADE_OFFER',
+      entity: 'trade_offers',
+      local_id: localOffer.id,
+      payload: bodyPayload,
+      status: 'local_saved',
+      server_persisted: false,
+      cloud_confirmed: false,
+      created_at: new Date().toISOString(),
+    });
+    await offlineSyncManager.refreshPendingCount();
+    return { success: true, offline: true, offer: localOffer };
+  },
+
+  async deleteTradeOffer(id: number): Promise<any> {
+    try {
+      const res = await authFetch(`/api/enhancements/offers/${id}`, {
+        method: 'DELETE',
+      });
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.success) {
+        const cached = await offlineStorage.getMeta('trade_offers_cache').catch(() => null);
+        if (cached && Array.isArray(cached.offers)) {
+          await offlineStorage.setMeta('trade_offers_cache', {
+            ...cached,
+            offers: cached.offers.filter((o: any) => Number(o.id) !== Number(id)),
+          });
+        }
+        return data;
+      }
+      return data;
+    } catch {
+      const cached = await offlineStorage.getMeta('trade_offers_cache').catch(() => null);
+      if (cached && Array.isArray(cached.offers)) {
+        await offlineStorage.setMeta('trade_offers_cache', {
+          ...cached,
+          offers: cached.offers.filter((o: any) => Number(o.id) !== Number(id)),
+        });
+      }
+      return { success: true, offline: true };
+    }
+  },
+
+  async getGiftItems(params?: {
+    search?: string;
+    company_name?: string;
+    supplier_account_id?: string | number;
+    transaction_type?: string;
+    from_date?: string;
+    to_date?: string;
+  }): Promise<any> {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set('search', params.search);
+    if (params?.company_name) qs.set('company', params.company_name);
+    if (params?.supplier_account_id) qs.set('supplier_id', String(params.supplier_account_id));
+    if (params?.transaction_type) qs.set('transaction_type', params.transaction_type);
+    if (params?.from_date) qs.set('from_date', params.from_date);
+    if (params?.to_date) qs.set('to_date', params.to_date);
+    const queryStr = qs.toString() ? `?${qs.toString()}` : '';
+
+    try {
+      const res = await authFetch(`/api/enhancements/gift-items${queryStr}`);
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.success) {
+        if (!queryStr) {
+          await offlineStorage.setMeta('gift_items_cache', data).catch(() => {});
+        }
+        return data;
+      }
+    } catch {
+      // Offline fallback
+    }
+
+    const cached = await offlineStorage.getMeta('gift_items_cache').catch(() => null);
+    let records: any[] = Array.isArray(cached?.records) ? cached.records : [];
+    if (params?.search) {
+      const term = params.search.toLowerCase();
+      records = records.filter(
+        (r) =>
+          String(r.gift_item_name || '').toLowerCase().includes(term) ||
+          String(r.gift_item_code || '').toLowerCase().includes(term) ||
+          String(r.company_name || '').toLowerCase().includes(term) ||
+          String(r.supplier_name || '').toLowerCase().includes(term)
+      );
+    }
+    if (params?.company_name && params.company_name !== 'ALL') {
+      records = records.filter(
+        (r) => String(r.company_name || '').toLowerCase() === params.company_name!.toLowerCase()
+      );
+    }
+    if (params?.supplier_account_id && String(params.supplier_account_id) !== 'ALL') {
+      records = records.filter(
+        (r) => Number(r.supplier_account_id) === Number(params.supplier_account_id)
+      );
+    }
+    if (params?.transaction_type && params.transaction_type !== 'ALL') {
+      records = records.filter(
+        (r) => String(r.transaction_type || '').toUpperCase() === params.transaction_type!.toUpperCase()
+      );
+    }
+
+    return {
+      success: true,
+      offline: true,
+      records,
+      ledger: Array.isArray(cached?.ledger) ? cached.ledger : [],
+      summary: cached?.summary || {
+        total_records: records.length,
+        distinct_gift_items: 0,
+        total_received_qty: 0,
+        total_issued_qty: 0,
+        total_available_gift_stock: 0,
+        total_gift_cost_value: 0,
+      },
+    };
+  },
+
+  async saveGiftItemRecord(payload: Record<string, any>, editingId?: number | null): Promise<any> {
+    const clientTxId =
+      payload.client_tx_id ||
+      (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `GIFT-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+    const bodyPayload = { ...payload, client_tx_id: clientTxId };
+
+    const isOfflineMode =
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      offlineSyncManager.getState().operatingMode === 'OFFLINE';
+
+    if (!isOfflineMode) {
+      try {
+        const url = editingId
+          ? `/api/enhancements/gift-items/${editingId}`
+          : '/api/enhancements/gift-items';
+        const res = await authFetch(url, {
+          method: editingId ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = await parseJsonSafe(res);
+        if (res.ok && data?.success) {
+          return data;
+        }
+        if (res.status < 500) {
+          return data;
+        }
+      } catch {
+        // Offline fallback
+      }
+    }
+
+    const cached = (await offlineStorage.getMeta('gift_items_cache').catch(() => null)) || {
+      records: [],
+      ledger: [],
+      summary: {},
+    };
+    const existingRecords: any[] = Array.isArray(cached.records) ? [...cached.records] : [];
+    const localRec = {
+      ...bodyPayload,
+      id: editingId || Date.now(),
+      sync_status: 'local_saved',
+    };
+    if (editingId) {
+      const idx = existingRecords.findIndex((r) => Number(r.id) === Number(editingId));
+      if (idx >= 0) existingRecords[idx] = { ...existingRecords[idx], ...localRec };
+      else existingRecords.unshift(localRec);
+    } else {
+      existingRecords.unshift(localRec);
+    }
+    await offlineStorage.setMeta('gift_items_cache', {
+      ...cached,
+      records: existingRecords,
+    });
+    await offlineStorage.enqueueSync({
+      client_tx_id: clientTxId,
+      device_id: offlineSyncManager.getState().deviceId,
+      action: 'SAVE_GIFT_ITEM_RECORD',
+      entity: 'gift_item_records',
+      local_id: localRec.id,
+      payload: bodyPayload,
+      status: 'local_saved',
+      server_persisted: false,
+      cloud_confirmed: false,
+      created_at: new Date().toISOString(),
+    });
+    await offlineSyncManager.refreshPendingCount();
+    return {
+      success: true,
+      offline: true,
+      record: localRec,
+      message: 'Gift Item record saved locally for synchronization.',
+    };
+  },
+
+  async deleteGiftItemRecord(id: number): Promise<any> {
+    try {
+      const res = await authFetch(`/api/enhancements/gift-items/${id}`, {
+        method: 'DELETE',
+      });
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.success) {
+        const cached = await offlineStorage.getMeta('gift_items_cache').catch(() => null);
+        if (cached && Array.isArray(cached.records)) {
+          await offlineStorage.setMeta('gift_items_cache', {
+            ...cached,
+            records: cached.records.filter((r: any) => Number(r.id) !== Number(id)),
+          });
+        }
+        return data;
+      }
+      return data;
+    } catch {
+      const cached = await offlineStorage.getMeta('gift_items_cache').catch(() => null);
+      if (cached && Array.isArray(cached.records)) {
+        await offlineStorage.setMeta('gift_items_cache', {
+          ...cached,
+          records: cached.records.filter((r: any) => Number(r.id) !== Number(id)),
+        });
+      }
+      return { success: true, offline: true };
+    }
+  },
+
+  // =========================================================================
+  // 45-DAY INVENTORY DEMAND (ONLINE + OFFLINE)
+  // =========================================================================
+
+  async getInventoryDemand45Days(params?: {
+    search?: string;
+    company?: string;
+    category?: string;
+    supplier_account_id?: string | number;
+    only_needed?: boolean;
+    history_days?: number;
+  }): Promise<any> {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set('search', params.search);
+    if (params?.company) qs.set('company', params.company);
+    if (params?.category) qs.set('category', params.category);
+    if (params?.supplier_account_id) qs.set('supplier_id', String(params.supplier_account_id));
+    if (params?.history_days) qs.set('history_days', String(params.history_days));
+    const queryStr = qs.toString() ? `?${qs.toString()}` : '';
+
+    const normalizeDemandRow = (r: any, idx: number, itemsMap?: Map<number, any>) => {
+      const itemObj = itemsMap?.get(Number(r.item_id));
+      const suggestedQty = round2Local(r.suggested_purchase_quantity ?? r.suggested_purchase_qty ?? 0);
+      const finalQty = round2Local(
+        r.final_demand_quantity ?? r.final_demand_qty ?? suggestedQty
+      );
+      const unitCost = round2Local(r.unit_cost ?? r.purchase_price ?? itemObj?.purchase_price ?? 0);
+      return {
+        s_no: idx + 1,
+        item_id: Number(r.item_id),
+        item_code: String(r.item_code || ''),
+        item_name: String(r.item_name || ''),
+        generic_name: String(r.generic_name || itemObj?.generic_name || ''),
+        company_name: String(r.company_name || ''),
+        category: String(r.category || ''),
+        packing: String(r.packing || '1x1'),
+        units_per_pack: Math.max(1, Number(r.units_per_pack || itemObj?.units_per_pack || 1)),
+        current_stock: round2Local(r.current_stock ?? 0),
+        gift_stock_packs: round2Local(r.gift_stock_packs ?? 0),
+        total_sold_packs_period: round2Local(r.total_sold_packs_period ?? r.sold_packs_period ?? 0),
+        history_days: Number(r.history_days || params?.history_days || 45),
+        average_daily_sales: round2Local(r.average_daily_sales ?? 0),
+        demand_45_days: round2Local(r.demand_45_days ?? 0),
+        minimum_stock: round2Local(r.minimum_stock ?? r.safety_stock ?? 0),
+        reorder_level: round2Local(r.reorder_level ?? r.safety_stock ?? 0),
+        safety_stock: round2Local(r.safety_stock ?? r.minimum_stock ?? 0),
+        incoming_stock: round2Local(r.incoming_stock ?? 0),
+        suggested_purchase_quantity: suggestedQty,
+        final_demand_quantity: finalQty,
+        supplier_account_id: r.supplier_account_id ? Number(r.supplier_account_id) : null,
+        supplier_name: String(r.supplier_name || 'General Supplier'),
+        unit_cost: unitCost,
+        estimated_cost: round2Local(r.estimated_cost ?? finalQty * unitCost),
+      };
+    };
+
+    try {
+      const res = await authFetch(`/api/inventory/demand-45-days${queryStr}`);
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.success) {
+        let rows = (Array.isArray(data.data) ? data.data : []).map((r: any, idx: number) =>
+          normalizeDemandRow(r, idx)
+        );
+        if (params?.only_needed) {
+          rows = rows
+            .filter((r: any) => r.suggested_purchase_quantity > 0)
+            .map((r: any, idx: number) => ({ ...r, s_no: idx + 1 }));
+        }
+        const companies = Array.from(
+          new Set(rows.map((r: any) => r.company_name).filter(Boolean))
+        ).sort() as string[];
+        const categories = Array.from(
+          new Set(rows.map((r: any) => r.category).filter(Boolean))
+        ).sort() as string[];
+        return {
+          ...data,
+          data: rows,
+          filters: data.filters || {
+            suppliers: data.suppliers || [],
+            companies,
+            categories,
+          },
+        };
+      }
+    } catch {
+      // Offline calculation fallback from IndexedDB
+    }
+
+    const historyDays = Math.min(365, Math.max(1, Number(params?.history_days || 45)));
+    const cutoffDate = new Date();
+    cutoffDate.setDate(cutoffDate.getDate() - historyDays);
+    const cutoffStr = cutoffDate.toISOString().slice(0, 10);
+
+    const [items, batches, sales, purchases, accounts] = await Promise.all([
+      offlineStorage.getAll<any>('items'),
+      offlineStorage.getAll<any>('inventory'),
+      offlineStorage.getAll<any>('sales'),
+      offlineStorage.getAll<any>('purchases'),
+      offlineStorage.getAll<any>('accounts'),
+    ]);
+
+    const suppliers = accounts
+      .filter((a) => ['Supplier', 'Customer & Supplier'].includes(String(a.account_group || '')))
+      .sort((a, b) => String(a.account_name || '').localeCompare(String(b.account_name || '')));
+
+    const soldByItem = new Map<number, number>();
+    for (const s of sales) {
+      const st = String(s.status || 'completed').toLowerCase();
+      if (!['completed', 'posted'].includes(st)) continue;
+      if (String(s.invoice_date || '').slice(0, 10) < cutoffStr) continue;
+      const lines = Array.isArray(s.items) ? s.items : Array.isArray(s.lines) ? s.lines : [];
+      for (const ln of lines) {
+        const iid = Number(ln.item_id || 0);
+        if (!iid) continue;
+        soldByItem.set(iid, (soldByItem.get(iid) || 0) + Number(ln.quantity || 0));
+      }
+    }
+
+    const incomingByItem = new Map<number, number>();
+    for (const p of purchases) {
+      const st = String(p.status || '').toLowerCase();
+      if (!['draft', 'held', 'on_hold', 'on hold', 'hold', 'pending'].includes(st)) continue;
+      const lines = Array.isArray(p.items) ? p.items : [];
+      for (const ln of lines) {
+        const iid = Number(ln.item_id || 0);
+        if (!iid) continue;
+        incomingByItem.set(
+          iid,
+          (incomingByItem.get(iid) || 0) + Number(ln.quantity || 0) + Number(ln.bonus_quantity || 0)
+        );
+      }
+    }
+
+    let computedRows = items
+      .filter((it) => String(it.status || 'Active').toLowerCase() === 'active')
+      .map((it, idx) => {
+        const itemBatches = batches.filter((b) => Number(b.item_id) === Number(it.id));
+        const currentStock =
+          itemBatches.length > 0
+            ? round2Local(itemBatches.reduce((sum, b) => sum + Number(b.current_pack_qty || 0), 0))
+            : round2Local(Number(it.opening_stock || 0));
+        const soldPeriod = round2Local(soldByItem.get(Number(it.id)) || 0);
+        const avgDaily = round2Local(soldPeriod / historyDays);
+        const demand45 = round2Local(avgDaily * 45);
+        const safety = round2Local(Number(it.minimum_stock || 0));
+        const incoming = round2Local(incomingByItem.get(Number(it.id)) || 0);
+        const suggested = Math.max(0, round2Local(demand45 + safety - currentStock - incoming));
+        const unitCost = round2Local(Number(it.purchase_price || it.trade_price || 0));
+        return normalizeDemandRow(
+          {
+            item_id: it.id,
+            item_code: it.item_code,
+            item_name: it.item_name,
+            generic_name: it.generic_name,
+            company_name: it.company_name,
+            category: it.category,
+            packing: it.packing,
+            units_per_pack: it.units_per_pack,
+            current_stock: currentStock,
+            sold_packs_period: soldPeriod,
+            history_days: historyDays,
+            average_daily_sales: avgDaily,
+            demand_45_days: demand45,
+            safety_stock: safety,
+            minimum_stock: safety,
+            incoming_stock: incoming,
+            suggested_purchase_quantity: suggested,
+            final_demand_quantity: suggested,
+            supplier_account_id: null,
+            supplier_name: it.company_name || 'General Supplier',
+            unit_cost: unitCost,
+          },
+          idx
+        );
+      });
+
+    if (params?.search) {
+      const q = params.search.toLowerCase();
+      computedRows = computedRows.filter(
+        (r) =>
+          r.item_name.toLowerCase().includes(q) ||
+          r.item_code.toLowerCase().includes(q) ||
+          r.company_name.toLowerCase().includes(q)
+      );
+    }
+    if (params?.company && params.company !== 'ALL') {
+      computedRows = computedRows.filter((r) => r.company_name === params.company);
+    }
+    if (params?.category && params.category !== 'ALL') {
+      computedRows = computedRows.filter((r) => r.category === params.category);
+    }
+    if (params?.only_needed) {
+      computedRows = computedRows.filter((r) => r.suggested_purchase_quantity > 0);
+    }
+    computedRows = computedRows.map((r, idx) => ({ ...r, s_no: idx + 1 }));
+
+    return {
+      success: true,
+      offline: true,
+      data: computedRows,
+      filters: {
+        suppliers,
+        companies: Array.from(new Set(items.map((i) => i.company_name).filter(Boolean))).sort(),
+        categories: Array.from(new Set(items.map((i) => i.category).filter(Boolean))).sort(),
+      },
+    };
+  },
+
+  async getInventoryDemands(): Promise<any> {
+    try {
+      const res = await authFetch('/api/inventory/demands');
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.success) {
+        await offlineStorage.setMeta('inventory_demands_cache', data.demands || []).catch(() => {});
+        return data;
+      }
+    } catch {
+      // Offline fallback
+    }
+    const cached = (await offlineStorage.getMeta('inventory_demands_cache').catch(() => [])) || [];
+    const demands = Array.isArray(cached) ? cached : [];
+    return {
+      success: true,
+      offline: true,
+      count: demands.length,
+      demands,
+    };
+  },
+
+  async saveInventoryDemand(payload: Record<string, any>, editingId?: number | null): Promise<any> {
+    const clientTxId =
+      payload.client_tx_id ||
+      (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `DMD-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+
+    const normalizedItems = Array.isArray(payload.items)
+      ? payload.items.map((it: any) => ({
+          ...it,
+          suggested_purchase_qty: Number(
+            it.suggested_purchase_qty ?? it.suggested_purchase_quantity ?? 0
+          ),
+          final_demand_qty: Number(
+            it.final_demand_qty ?? it.final_demand_quantity ?? it.suggested_purchase_quantity ?? 0
+          ),
+          purchase_price: Number(it.purchase_price ?? it.unit_cost ?? 0),
+        }))
+      : [];
+
+    const bodyPayload: Record<string, any> = {
+      ...payload,
+      client_tx_id: clientTxId,
+      items: normalizedItems,
+    };
+
+    const isOfflineMode =
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      offlineSyncManager.getState().operatingMode === 'OFFLINE';
+
+    if (!isOfflineMode) {
+      try {
+        const url = editingId ? `/api/inventory/demands/${editingId}` : '/api/inventory/demands';
+        const res = await authFetch(url, {
+          method: editingId ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = await parseJsonSafe(res);
+        if (res.ok && data?.success) {
+          return {
+            ...data,
+            demand_number: data.demand_number || data.demand?.demand_number,
+          };
+        }
+        if (res.status < 500) {
+          return data;
+        }
+      } catch {
+        // Offline fallback
+      }
+    }
+
+    const existing = (await offlineStorage.getMeta('inventory_demands_cache').catch(() => [])) || [];
+    const list: any[] = Array.isArray(existing) ? [...existing] : [];
+    const demandNo =
+      bodyPayload.demand_number ||
+      `DMD-${new Date().getFullYear()}-${String(list.length + 1).padStart(4, '0')}`;
+    const localDemand = {
+      ...bodyPayload,
+      id: editingId || Date.now(),
+      demand_number: demandNo,
+      total_items: normalizedItems.length,
+      sync_status: 'local_saved',
+    };
+    if (editingId) {
+      const idx = list.findIndex((d) => Number(d.id) === Number(editingId));
+      if (idx >= 0) list[idx] = { ...list[idx], ...localDemand };
+      else list.unshift(localDemand);
+    } else {
+      list.unshift(localDemand);
+    }
+    await offlineStorage.setMeta('inventory_demands_cache', list);
+    await offlineStorage.enqueueSync({
+      client_tx_id: clientTxId,
+      device_id: offlineSyncManager.getState().deviceId,
+      action: 'SAVE_INVENTORY_DEMAND',
+      entity: 'inventory_demands',
+      local_id: localDemand.id,
+      payload: { ...bodyPayload, demand_number: demandNo },
+      status: 'local_saved',
+      server_persisted: false,
+      cloud_confirmed: false,
+      created_at: new Date().toISOString(),
+    });
+    await offlineSyncManager.refreshPendingCount();
+    return {
+      success: true,
+      offline: true,
+      demand: localDemand,
+      demand_number: demandNo,
+      message: `45-Day Inventory Demand (${demandNo}) saved locally.`,
+    };
+  },
+
+  async approveInventoryDemand(id: number, status: 'Approved' | 'Pending' = 'Approved'): Promise<any> {
+    try {
+      const res = await authFetch(`/api/inventory/demands/${id}/approve`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+      });
+      return await parseJsonSafe(res);
+    } catch {
+      const cached = (await offlineStorage.getMeta('inventory_demands_cache').catch(() => [])) || [];
+      if (Array.isArray(cached)) {
+        const updated = cached.map((d: any) => (Number(d.id) === Number(id) ? { ...d, status } : d));
+        await offlineStorage.setMeta('inventory_demands_cache', updated);
+      }
+      return { success: true, offline: true };
+    }
+  },
+
+  async deleteInventoryDemand(id: number): Promise<any> {
+    try {
+      const res = await authFetch(`/api/inventory/demands/${id}`, {
+        method: 'DELETE',
+      });
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.success) {
+        const cached = (await offlineStorage.getMeta('inventory_demands_cache').catch(() => [])) || [];
+        if (Array.isArray(cached)) {
+          await offlineStorage.setMeta(
+            'inventory_demands_cache',
+            cached.filter((d: any) => Number(d.id) !== Number(id))
+          );
+        }
+      }
+      return data;
+    } catch {
+      const cached = (await offlineStorage.getMeta('inventory_demands_cache').catch(() => [])) || [];
+      if (Array.isArray(cached)) {
+        await offlineStorage.setMeta(
+          'inventory_demands_cache',
+          cached.filter((d: any) => Number(d.id) !== Number(id))
+        );
+      }
+      return { success: true, offline: true };
+    }
+  },
+
+  // =========================================================================
+  // LOCAL UDHAR REGISTER (ONLINE + OFFLINE)
+  // =========================================================================
+
+  async getLocalUdharRegister(): Promise<any> {
+    try {
+      const res = await authFetch('/api/enhancements/local-udhar');
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.success) {
+        await offlineStorage.setMeta('local_udhar_snapshot', {
+          persons: data.persons || [],
+          transactions: data.transactions || [],
+          cashBankAccounts: data.cashBankAccounts || [],
+          receivables: data.receivables || null,
+          updated_at: new Date().toISOString(),
+        }).catch(() => {});
+        return data;
+      }
+    } catch {
+      // Offline fallback
+    }
+
+    const snap = (await offlineStorage.getMeta('local_udhar_snapshot').catch(() => null)) || {
+      persons: [],
+      transactions: [],
+      cashBankAccounts: [],
+      receivables: null,
+    };
+    const persons: any[] = Array.isArray(snap.persons) ? snap.persons : [];
+    const transactions: any[] = Array.isArray(snap.transactions) ? snap.transactions : [];
+    const accounts = await offlineStorage.getAll<any>('accounts').catch(() => []);
+
+    const cashBankAccounts =
+      Array.isArray(snap.cashBankAccounts) && snap.cashBankAccounts.length > 0
+        ? snap.cashBankAccounts
+        : accounts.filter(
+            (a) =>
+              ['Cash in Hand', 'Bank', 'Bank Accounts'].includes(String(a.account_group || '')) ||
+              ['1010', '1020'].includes(String(a.account_code || ''))
+          );
+
+    const formalCustomers = accounts.filter(
+      (a) =>
+        String(a.account_group || '').toLowerCase() === 'customer' &&
+        String(a.status || 'Active').toLowerCase() === 'active'
+    );
+    const monthlyCustomerReceivable = round2Local(
+      formalCustomers.reduce((sum, c) => {
+        const bal = Number(c.current_balance || 0);
+        return c.current_balance_type === 'Credit' ? sum : sum + (bal > 0 ? bal : 0);
+      }, 0)
+    );
+    const localUdharReceivable = round2Local(
+      persons.reduce(
+        (sum, p) => sum + (Number(p.current_balance || 0) > 0 ? Number(p.current_balance || 0) : 0),
+        0
+      )
+    );
+    const localUdharActiveCount = persons.filter((p) => Number(p.current_balance || 0) > 0).length;
+
+    return {
+      success: true,
+      offline: true,
+      persons,
+      transactions,
+      cashBankAccounts,
+      receivables: {
+        monthlyCustomerReceivable,
+        formalCustomerCount: formalCustomers.length,
+        localUdharReceivable,
+        localUdharPersonsCount: persons.length,
+        localUdharActiveCount,
+        grandTotalReceivable: round2Local(monthlyCustomerReceivable + localUdharReceivable),
+      },
+    };
+  },
+
+  async getLocalUdharPersonLedger(personId: number): Promise<any> {
+    try {
+      const res = await authFetch(`/api/enhancements/local-udhar/persons/${personId}/ledger`);
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.success) {
+        return data;
+      }
+    } catch {
+      // Offline fallback
+    }
+
+    const snap = (await offlineStorage.getMeta('local_udhar_snapshot').catch(() => null)) || {
+      persons: [],
+      transactions: [],
+    };
+    const persons: any[] = Array.isArray(snap.persons) ? snap.persons : [];
+    const transactions: any[] = Array.isArray(snap.transactions) ? snap.transactions : [];
+    const person = persons.find((p) => Number(p.id) === Number(personId)) || null;
+    const rawTx = transactions
+      .filter((t) => Number(t.person_id) === Number(personId))
+      .sort((a, b) =>
+        String(a.entry_datetime || a.entry_date || '').localeCompare(
+          String(b.entry_datetime || b.entry_date || '')
+        )
+      );
+
+    let runningBalance = 0;
+    const ledger = rawTx.map((tx) => {
+      const udhar = round2Local(Number(tx.udhar_amount || 0));
+      const received = round2Local(Number(tx.received_amount || 0));
+      runningBalance = round2Local(runningBalance + udhar - received);
+      let description = '';
+      if (tx.entry_type === 'UDHAR') {
+        description = tx.remarks ? `Udhar - ${tx.remarks}` : 'Udhar';
+      } else {
+        const modePart = tx.payment_mode ? ` (${tx.payment_mode})` : '';
+        const voucherPart = tx.cash_book_voucher_number
+          ? ` [Voucher #${tx.cash_book_voucher_number}]`
+          : '';
+        description = tx.remarks
+          ? `Payment Received${modePart}${voucherPart} - ${tx.remarks}`
+          : `Payment Received${modePart}${voucherPart}`;
+      }
+      return {
+        id: tx.id,
+        client_tx_id: tx.client_tx_id,
+        entry_type: tx.entry_type,
+        date: tx.entry_datetime || tx.entry_date,
+        entry_date: tx.entry_date,
+        entry_datetime: tx.entry_datetime,
+        description,
+        udhar,
+        received,
+        balance: runningBalance,
+        payment_mode: tx.payment_mode,
+        cash_book_voucher_id: tx.cash_book_voucher_id,
+        cash_book_voucher_number: tx.cash_book_voucher_number,
+        remarks: tx.remarks,
+      };
+    });
+
+    return {
+      success: true,
+      offline: true,
+      person,
+      ledger,
+    };
+  },
+
+  async addLocalUdharPerson(payload: {
+    person_name: string;
+    mobile_number?: string;
+    client_tx_id?: string;
+  }): Promise<any> {
+    const clientTxId =
+      payload.client_tx_id ||
+      (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `UDH-PER-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+    const bodyPayload = {
+      ...payload,
+      client_tx_id: clientTxId,
+    };
+
+    const isOfflineMode =
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      offlineSyncManager.getState().operatingMode === 'OFFLINE';
+
+    if (!isOfflineMode) {
+      try {
+        const res = await authFetch('/api/enhancements/local-udhar/persons', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = await parseJsonSafe(res);
+        if (res.ok && data?.success) {
+          await this.getLocalUdharRegister().catch(() => null);
+          return data;
+        }
+        if (res.status < 500) {
+          throw new Error(data?.error || 'Could not add person.');
+        }
+      } catch (err: any) {
+        if (typeof navigator !== 'undefined' && navigator.onLine !== false && err?.message && !err.message.includes('Failed to fetch')) {
+          throw err;
+        }
+      }
+    }
+
+    const snap = (await offlineStorage.getMeta('local_udhar_snapshot').catch(() => null)) || {
+      persons: [],
+      transactions: [],
+      cashBankAccounts: [],
+      receivables: null,
+    };
+    const persons: any[] = Array.isArray(snap.persons) ? [...snap.persons] : [];
+    const newPerson = {
+      id: Date.now(),
+      client_tx_id: clientTxId,
+      person_name: String(payload.person_name || '').trim(),
+      mobile_number: String(payload.mobile_number || '').trim(),
+      total_udhar: 0,
+      total_received: 0,
+      current_balance: 0,
+      status: 'Active',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      sync_status: 'local_saved',
+    };
+    persons.push(newPerson);
+    persons.sort((a, b) => String(a.person_name || '').localeCompare(String(b.person_name || '')));
+    await offlineStorage.setMeta('local_udhar_snapshot', {
+      ...snap,
+      persons,
+      updated_at: new Date().toISOString(),
+    });
+    await offlineStorage.enqueueSync({
+      client_tx_id: clientTxId,
+      device_id: offlineSyncManager.getState().deviceId,
+      action: 'ADD_LOCAL_UDHAR_PERSON',
+      entity: 'local_udhar',
+      local_id: newPerson.id,
+      payload: bodyPayload,
+      status: 'local_saved',
+      server_persisted: false,
+      cloud_confirmed: false,
+      created_at: new Date().toISOString(),
+    });
+    await offlineSyncManager.refreshPendingCount();
+    return { success: true, offline: true, person: newPerson };
+  },
+
+  async updateLocalUdharPerson(
+    id: number,
+    payload: { person_name: string; mobile_number?: string; client_tx_id?: string }
+  ): Promise<any> {
+    const isOfflineMode =
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      offlineSyncManager.getState().operatingMode === 'OFFLINE';
+
+    if (!isOfflineMode) {
+      try {
+        const res = await authFetch(`/api/enhancements/local-udhar/persons/${id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await parseJsonSafe(res);
+        if (res.ok && data?.success) {
+          await this.getLocalUdharRegister().catch(() => null);
+          return data;
+        }
+        if (res.status < 500) {
+          throw new Error(data?.error || 'Could not update person.');
+        }
+      } catch (err: any) {
+        if (
+          typeof navigator !== 'undefined' &&
+          navigator.onLine !== false &&
+          err?.message &&
+          !err.message.includes('Failed to fetch')
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    const snap = (await offlineStorage.getMeta('local_udhar_snapshot').catch(() => null)) || {
+      persons: [],
+      transactions: [],
+    };
+    const persons: any[] = Array.isArray(snap.persons) ? [...snap.persons] : [];
+    const target = persons.find((p: any) => Number(p.id) === Number(id));
+    const updatedPersons = persons.map((p: any) =>
+      Number(p.id) === Number(id)
+        ? {
+            ...p,
+            person_name: String(payload.person_name || p.person_name).trim(),
+            mobile_number: payload.mobile_number ?? p.mobile_number,
+            updated_at: new Date().toISOString(),
+            sync_status: 'local_saved',
+          }
+        : p
+    );
+    const updatedTx = (Array.isArray(snap.transactions) ? snap.transactions : []).map((t: any) =>
+      Number(t.person_id) === Number(id)
+        ? { ...t, person_name: String(payload.person_name || t.person_name).trim() }
+        : t
+    );
+    await offlineStorage.setMeta('local_udhar_snapshot', {
+      ...snap,
+      persons: updatedPersons,
+      transactions: updatedTx,
+      updated_at: new Date().toISOString(),
+    });
+    const queueTxId = `UDH-PER-UPD-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    await offlineStorage.enqueueSync({
+      client_tx_id: queueTxId,
+      device_id: offlineSyncManager.getState().deviceId,
+      action: 'UPDATE_LOCAL_UDHAR_PERSON',
+      entity: 'local_udhar',
+      local_id: id,
+      payload: {
+        person_id: id,
+        person_client_tx_id: payload.client_tx_id || target?.client_tx_id,
+        person_name: String(payload.person_name || '').trim(),
+        mobile_number: String(payload.mobile_number || '').trim(),
+      },
+      status: 'local_saved',
+      server_persisted: false,
+      cloud_confirmed: false,
+      created_at: new Date().toISOString(),
+    });
+    await offlineSyncManager.refreshPendingCount();
+    return {
+      success: true,
+      offline: true,
+      person: updatedPersons.find((p: any) => Number(p.id) === Number(id)) || null,
+    };
+  },
+
+  async updateLocalUdharTransaction(
+    txId: number,
+    payload: {
+      entry_type?: 'UDHAR' | 'RECEIVE' | string;
+      udhar_amount?: number;
+      received_amount?: number;
+      amount?: number;
+      payment_mode?: 'Cash' | 'Bank';
+      cash_bank_account_id?: number | null;
+      remarks?: string;
+      entry_client_tx_id?: string;
+    }
+  ): Promise<any> {
+    const snapBefore = (await offlineStorage.getMeta('local_udhar_snapshot').catch(() => null)) || {
+      persons: [],
+      transactions: [],
+    };
+    const existingTx = (Array.isArray(snapBefore.transactions) ? snapBefore.transactions : []).find(
+      (t: any) =>
+        Number(t.id) === Number(txId) ||
+        (payload.entry_client_tx_id && t.client_tx_id === payload.entry_client_tx_id)
+    );
+
+    const bodyPayload = {
+      ...payload,
+      tx_id: txId,
+      entry_client_tx_id: payload.entry_client_tx_id || existingTx?.client_tx_id,
+    };
+
+    const isOfflineMode =
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      offlineSyncManager.getState().operatingMode === 'OFFLINE';
+
+    if (!isOfflineMode) {
+      try {
+        const res = await authFetch(`/api/enhancements/local-udhar/transactions/${txId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = await parseJsonSafe(res);
+        if (res.ok && data?.success) {
+          await this.getLocalUdharRegister().catch(() => null);
+          return data;
+        }
+        if (res.status < 500) {
+          throw new Error(data?.error || 'Could not update transaction.');
+        }
+      } catch (err: any) {
+        if (
+          typeof navigator !== 'undefined' &&
+          navigator.onLine !== false &&
+          err?.message &&
+          !err.message.includes('Failed to fetch')
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    // Offline fallback: update transaction in snapshot, recalculate person balance, update local cash_book if RECEIVE
+    const transactions: any[] = Array.isArray(snapBefore.transactions)
+      ? [...snapBefore.transactions]
+      : [];
+    const tIdx = transactions.findIndex(
+      (t) =>
+        Number(t.id) === Number(txId) ||
+        (payload.entry_client_tx_id && t.client_tx_id === payload.entry_client_tx_id)
+    );
+    if (tIdx < 0) {
+      throw new Error('Transaction not found in offline cache.');
+    }
+
+    const oldTx = transactions[tIdx];
+    const entryType = String(oldTx.entry_type || payload.entry_type || 'UDHAR').toUpperCase();
+    const nextRemarks =
+      payload.remarks !== undefined
+        ? String(payload.remarks || '').trim()
+        : String(oldTx.remarks || '').trim();
+    const nextAmount = round2Local(
+      Number(
+        payload.amount ??
+          (entryType === 'RECEIVE'
+            ? payload.received_amount ?? oldTx.received_amount
+            : payload.udhar_amount ?? oldTx.udhar_amount)
+      )
+    );
+    if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+      throw new Error('Amount must be greater than 0.');
+    }
+
+    const nextMode =
+      entryType === 'RECEIVE'
+        ? payload.payment_mode || oldTx.payment_mode || 'Cash'
+        : oldTx.payment_mode || '';
+
+    const updatedTx = {
+      ...oldTx,
+      udhar_amount: entryType === 'UDHAR' ? nextAmount : 0,
+      received_amount: entryType === 'RECEIVE' ? nextAmount : 0,
+      payment_mode: nextMode,
+      cash_bank_account_id:
+        entryType === 'RECEIVE'
+          ? payload.cash_bank_account_id !== undefined
+            ? payload.cash_bank_account_id
+            : oldTx.cash_bank_account_id
+          : null,
+      remarks: nextRemarks,
+      updated_at: new Date().toISOString(),
+      sync_status: 'local_saved',
+    };
+    transactions[tIdx] = updatedTx;
+
+    const persons: any[] = Array.isArray(snapBefore.persons) ? [...snapBefore.persons] : [];
+    const personId = Number(oldTx.person_id);
+    let updatedPerson: any = null;
+    const pIdx = persons.findIndex((p) => Number(p.id) === personId);
+    if (pIdx >= 0) {
+      const personTxs = transactions.filter((t) => Number(t.person_id) === personId);
+      const totalUdhar = round2Local(
+        personTxs.reduce((s, t) => s + Number(t.udhar_amount || 0), 0)
+      );
+      const totalReceived = round2Local(
+        personTxs.reduce((s, t) => s + Number(t.received_amount || 0), 0)
+      );
+      updatedPerson = {
+        ...persons[pIdx],
+        total_udhar: totalUdhar,
+        total_received: totalReceived,
+        current_balance: round2Local(totalUdhar - totalReceived),
+        updated_at: new Date().toISOString(),
+      };
+      persons[pIdx] = updatedPerson;
+    }
+
+    if (entryType === 'RECEIVE') {
+      try {
+        const allCb = await offlineStorage.getAll<any>('cash_book');
+        const matchedCb = allCb.find(
+          (v) =>
+            (oldTx.client_tx_id && v.client_tx_id === `CB-${oldTx.client_tx_id}`) ||
+            (oldTx.cash_book_voucher_number &&
+              v.voucher_number === oldTx.cash_book_voucher_number)
+        );
+        if (matchedCb) {
+          await offlineStorage.put('cash_book', {
+            ...matchedCb,
+            payment_mode: nextMode,
+            cash_bank_account_id: updatedTx.cash_bank_account_id,
+            amount: nextAmount,
+            receipt_amount: nextAmount,
+            net_amount: nextAmount,
+            description: nextRemarks
+              ? `Local Udhar Receipt (${oldTx.person_name || 'Local Udhar'}) - ${nextRemarks}`
+              : `Local Udhar Receipt (${oldTx.person_name || 'Local Udhar'})`,
+            sync_status: 'local_saved',
+          });
+        }
+      } catch {
+        // ignore if local cash_book record not cached
+      }
+    }
+
+    await offlineStorage.setMeta('local_udhar_snapshot', {
+      ...snapBefore,
+      persons,
+      transactions,
+      updated_at: new Date().toISOString(),
+    });
+
+    const queueTxId = `UDH-UPD-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    await offlineStorage.enqueueSync({
+      client_tx_id: queueTxId,
+      device_id: offlineSyncManager.getState().deviceId,
+      action: 'UPDATE_LOCAL_UDHAR_ENTRY',
+      entity: 'local_udhar',
+      local_id: updatedTx.id,
+      payload: bodyPayload,
+      status: 'local_saved',
+      server_persisted: false,
+      cloud_confirmed: false,
+      created_at: new Date().toISOString(),
+    });
+    await offlineSyncManager.refreshPendingCount();
+
+    return {
+      success: true,
+      offline: true,
+      transaction: updatedTx,
+      person: updatedPerson,
+    };
+  },
+
+  async addLocalUdharEntry(payload: {
+    person_id: number;
+    person_client_tx_id?: string;
+    person_name?: string;
+    udhar_amount: number;
+    remarks?: string;
+    client_tx_id?: string;
+  }): Promise<any> {
+    const clientTxId =
+      payload.client_tx_id ||
+      (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `UDH-ENT-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+
+    const now = new Date();
+    const pkt = getPakistanDateParts(now);
+    const entryDate = getPakistanDateISO(now);
+    const entryDateTime = `${entryDate} ${String(pkt.hour).padStart(2, '0')}:${String(
+      pkt.minute
+    ).padStart(2, '0')}:${String(pkt.second).padStart(2, '0')}`;
+
+    const snapBefore = (await offlineStorage.getMeta('local_udhar_snapshot').catch(() => null)) || {
+      persons: [],
+      transactions: [],
+    };
+    const matchedPerson = (Array.isArray(snapBefore.persons) ? snapBefore.persons : []).find(
+      (p: any) => Number(p.id) === Number(payload.person_id)
+    );
+
+    const bodyPayload = {
+      ...payload,
+      amount: payload.udhar_amount,
+      person_client_tx_id: payload.person_client_tx_id || matchedPerson?.client_tx_id,
+      entry_date: entryDate,
+      entry_datetime: entryDateTime,
+      client_tx_id: clientTxId,
+    };
+
+    const isOfflineMode =
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      offlineSyncManager.getState().operatingMode === 'OFFLINE';
+
+    if (!isOfflineMode) {
+      try {
+        const res = await authFetch('/api/enhancements/local-udhar/udhar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = await parseJsonSafe(res);
+        if (res.ok && data?.success) {
+          await this.getLocalUdharRegister().catch(() => null);
+          return data;
+        }
+        if (res.status < 500) {
+          throw new Error(data?.error || 'Failed to save Udhar entry.');
+        }
+      } catch (err: any) {
+        if (typeof navigator !== 'undefined' && navigator.onLine !== false && err?.message && !err.message.includes('Failed to fetch')) {
+          throw err;
+        }
+      }
+    }
+
+    const persons: any[] = Array.isArray(snapBefore.persons) ? [...snapBefore.persons] : [];
+    const transactions: any[] = Array.isArray(snapBefore.transactions)
+      ? [...snapBefore.transactions]
+      : [];
+    const amt = round2Local(payload.udhar_amount);
+    let updatedPerson = matchedPerson;
+    const pIdx = persons.findIndex((p) => Number(p.id) === Number(payload.person_id));
+    if (pIdx >= 0) {
+      const p = persons[pIdx];
+      updatedPerson = {
+        ...p,
+        total_udhar: round2Local(Number(p.total_udhar || 0) + amt),
+        current_balance: round2Local(Number(p.current_balance || 0) + amt),
+        updated_at: entryDateTime,
+      };
+      persons[pIdx] = updatedPerson;
+    }
+
+    const txRecord = {
+      id: Date.now(),
+      client_tx_id: clientTxId,
+      person_id: Number(payload.person_id),
+      person_name: updatedPerson?.person_name || payload.person_name || '',
+      entry_type: 'UDHAR',
+      entry_date: entryDate,
+      entry_datetime: entryDateTime,
+      udhar_amount: amt,
+      received_amount: 0,
+      remarks: String(payload.remarks || '').trim(),
+      sync_status: 'local_saved',
+    };
+    transactions.push(txRecord);
+
+    await offlineStorage.setMeta('local_udhar_snapshot', {
+      ...snapBefore,
+      persons,
+      transactions,
+      updated_at: new Date().toISOString(),
+    });
+    await offlineStorage.enqueueSync({
+      client_tx_id: clientTxId,
+      device_id: offlineSyncManager.getState().deviceId,
+      action: 'ADD_LOCAL_UDHAR_ENTRY',
+      entity: 'local_udhar',
+      local_id: txRecord.id,
+      payload: bodyPayload,
+      status: 'local_saved',
+      server_persisted: false,
+      cloud_confirmed: false,
+      created_at: new Date().toISOString(),
+    });
+    await offlineSyncManager.refreshPendingCount();
+    return {
+      success: true,
+      offline: true,
+      transaction: txRecord,
+      person: updatedPerson,
+    };
+  },
+
+  async receiveLocalUdharPayment(payload: {
+    person_id: number;
+    person_client_tx_id?: string;
+    person_name?: string;
+    received_amount: number;
+    payment_mode: 'Cash' | 'Bank';
+    cash_bank_account_id?: number | null;
+    remarks?: string;
+    client_tx_id?: string;
+  }): Promise<any> {
+    const clientTxId =
+      payload.client_tx_id ||
+      (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `UDH-RCV-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+
+    const now = new Date();
+    const pkt = getPakistanDateParts(now);
+    const entryDate = getPakistanDateISO(now);
+    const entryDateTime = `${entryDate} ${String(pkt.hour).padStart(2, '0')}:${String(
+      pkt.minute
+    ).padStart(2, '0')}:${String(pkt.second).padStart(2, '0')}`;
+
+    const snapBefore = (await offlineStorage.getMeta('local_udhar_snapshot').catch(() => null)) || {
+      persons: [],
+      transactions: [],
+    };
+    const matchedPerson = (Array.isArray(snapBefore.persons) ? snapBefore.persons : []).find(
+      (p: any) => Number(p.id) === Number(payload.person_id)
+    );
+
+    const bodyPayload = {
+      ...payload,
+      amount: payload.received_amount,
+      person_client_tx_id: payload.person_client_tx_id || matchedPerson?.client_tx_id,
+      entry_date: entryDate,
+      entry_datetime: entryDateTime,
+      client_tx_id: clientTxId,
+    };
+
+    const isOfflineMode =
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      offlineSyncManager.getState().operatingMode === 'OFFLINE';
+
+    if (!isOfflineMode) {
+      try {
+        const res = await authFetch('/api/enhancements/local-udhar/receive-payment', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = await parseJsonSafe(res);
+        if (res.ok && data?.success) {
+          await this.getLocalUdharRegister().catch(() => null);
+          return {
+            ...data,
+            voucher_number:
+              data.voucher_number ||
+              data.cashBookVoucher?.voucher_number ||
+              data.transaction?.cash_book_voucher_number ||
+              '',
+          };
+        }
+        if (res.status < 500) {
+          throw new Error(data?.error || 'Failed to record payment receipt.');
+        }
+      } catch (err: any) {
+        if (typeof navigator !== 'undefined' && navigator.onLine !== false && err?.message && !err.message.includes('Failed to fetch')) {
+          throw err;
+        }
+      }
+    }
+
+    // Offline fallback: update local udhar person/tx + record linked receipt in local cash_book store
+    const persons: any[] = Array.isArray(snapBefore.persons) ? [...snapBefore.persons] : [];
+    const transactions: any[] = Array.isArray(snapBefore.transactions)
+      ? [...snapBefore.transactions]
+      : [];
+    const amt = round2Local(payload.received_amount);
+    let updatedPerson = matchedPerson;
+    const pIdx = persons.findIndex((p) => Number(p.id) === Number(payload.person_id));
+    if (pIdx >= 0) {
+      const p = persons[pIdx];
+      updatedPerson = {
+        ...p,
+        total_received: round2Local(Number(p.total_received || 0) + amt),
+        current_balance: round2Local(Number(p.current_balance || 0) - amt),
+        updated_at: entryDateTime,
+      };
+      persons[pIdx] = updatedPerson;
+    }
+
+    const voucherNo = `CBR-LOC-${Date.now().toString().slice(-6)}`;
+    const personLabel = updatedPerson?.person_name || payload.person_name || 'Local Udhar';
+    await offlineStorage.put('cash_book', {
+      id: Date.now(),
+      client_tx_id: `CB-${clientTxId}`,
+      voucher_number: voucherNo,
+      voucher_date: entryDate,
+      transaction_type: 'Receipt',
+      payment_mode: payload.payment_mode,
+      cash_bank_account_id: payload.cash_bank_account_id || null,
+      party_name: `Local Udhar - ${personLabel}`,
+      description: payload.remarks
+        ? `Local Udhar Receipt (${personLabel}) - ${payload.remarks}`
+        : `Local Udhar Receipt (${personLabel})`,
+      amount: amt,
+      status: 'posted',
+      sync_status: 'local_saved',
+      created_at: new Date().toISOString(),
+    });
+
+    const txRecord = {
+      id: Date.now() + 1,
+      client_tx_id: clientTxId,
+      person_id: Number(payload.person_id),
+      person_name: personLabel,
+      entry_type: 'RECEIVE',
+      entry_date: entryDate,
+      entry_datetime: entryDateTime,
+      udhar_amount: 0,
+      received_amount: amt,
+      payment_mode: payload.payment_mode,
+      cash_book_voucher_number: voucherNo,
+      remarks: String(payload.remarks || '').trim(),
+      sync_status: 'local_saved',
+    };
+    transactions.push(txRecord);
+
+    await offlineStorage.setMeta('local_udhar_snapshot', {
+      ...snapBefore,
+      persons,
+      transactions,
+      updated_at: new Date().toISOString(),
+    });
+    await offlineStorage.enqueueSync({
+      client_tx_id: clientTxId,
+      device_id: offlineSyncManager.getState().deviceId,
+      action: 'RECEIVE_LOCAL_UDHAR_PAYMENT',
+      entity: 'local_udhar',
+      local_id: txRecord.id,
+      payload: bodyPayload,
+      status: 'local_saved',
+      server_persisted: false,
+      cloud_confirmed: false,
+      created_at: new Date().toISOString(),
+    });
+    await offlineSyncManager.refreshPendingCount();
+    return {
+      success: true,
+      offline: true,
+      transaction: txRecord,
+      person: updatedPerson,
+      voucher_number: voucherNo,
+    };
+  },
 };
-
-
-
-
-

@@ -278,7 +278,14 @@ export const AccountViewModal: React.FC<AccountViewModalProps> = ({
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-2.5 rounded-lg bg-white border border-emerald-200">
+                <span className="text-[10px] font-bold text-slate-400 uppercase">City</span>
+                <div className="font-bold text-slate-900 mt-0.5">
+                  {account.city || account.town_name || <span className="text-slate-400 font-normal">Not assigned</span>}
+                </div>
+              </div>
+
               <div className="p-2.5 rounded-lg bg-white border border-emerald-200">
                 <span className="text-[10px] font-bold text-slate-400 uppercase">Town</span>
                 <div className="font-bold text-slate-900 mt-0.5">
@@ -305,11 +312,11 @@ export const AccountViewModal: React.FC<AccountViewModalProps> = ({
           {/* Contact & Address Information */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-              <span className="text-slate-400 font-medium">Contact Person & Phone</span>
-              <div className="font-semibold text-slate-900">
-                {account.contact_person || '—'}
+              <span className="text-slate-400 font-medium">Contact Number & Representative</span>
+              <div className="font-mono font-semibold text-slate-900">
+                {account.phone || 'No phone recorded'}
               </div>
-              <div className="font-mono text-slate-600">{account.phone || 'No phone recorded'}</div>
+              <div className="text-slate-600">{account.contact_person || '—'}</div>
             </div>
 
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
@@ -341,9 +348,15 @@ export const AccountViewModal: React.FC<AccountViewModalProps> = ({
             </div>
 
             <div className="sm:col-span-2 p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-              <span className="text-slate-400 font-medium">Market Street Address</span>
+              <span className="text-slate-400 font-medium">Address</span>
               <div className="font-medium text-slate-800">
-                {account.address ? `${account.address}${account.town_name || account.city ? `, ${account.town_name || account.city}` : ''}` : account.town_name || account.city || '—'}
+                {account.address || '—'}
+                {(account.town_name || account.city) && (
+                  <span className="text-slate-500">
+                    {' '}
+                    ({[account.town_name, account.city].filter(Boolean).filter((v, idx, arr) => arr.indexOf(v) === idx).join(', ')})
+                  </span>
+                )}
               </div>
               {account.notes && (
                 <div className="text-[11px] text-slate-500 pt-1 border-t border-slate-200/60 mt-1">

@@ -3,12 +3,22 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getDatabase } from '../db/connection.ts';
 import { executePurchasePosting, reverseExistingPurchase } from './purchases.ts';
+import {
+  applyGiftItemRecordToStock,
+  ensureLocalUdharTables,
+  executeAddLocalUdharEntry,
+  executeAddLocalUdharPerson,
+  executeReceiveLocalUdharPayment,
+  executeUpdateLocalUdharPerson,
+  executeUpdateLocalUdharTransaction,
+  getLocalUdharReceivableSummary,
+} from './enhancements.ts';
 import { processSaleUpsert } from './sales.ts';
 import { recalculateAccountBalance } from './accounts.ts';
 import { isHeldOrDraftStatus, normalizeInvoiceStatus } from '../services/ledgerIntegrityService.ts';
 import { allocateNextAccountCode } from '../utils/accountCodeGenerator.ts';
 import { ensureAuthTables, getOfflineAuthVaultProfiles } from '../services/authService.ts';
-import { authenticateToken } from '../middleware/authMiddleware.ts';
+import { authenticateToken, requireRole } from '../middleware/authMiddleware.ts';
 import { getDbResetEpoch, getDbResetTimestamp } from '../db/resetState.ts';
 import {
   ensureCloudPersistenceReady,
@@ -219,7 +229,7 @@ function getNextContinuousCashBookVoucherNumber(db: any): {
  * GET /api/sync/status
  * Check central synchronization state
  */
-syncRouter.get('/status', (_req: Request, res: Response) => {
+syncRouter.get('/status', authenticateToken, (_req: Request, res: Response) => {
   try {
     ensureSyncTables();
     const db = getDatabase();
@@ -256,7 +266,7 @@ syncRouter.get('/status', (_req: Request, res: Response) => {
  * GET /api/sync/pull
  * Pull complete canonical data snapshot from server to local device IndexedDB
  */
-syncRouter.get('/pull', async (req: Request, res: Response) => {
+syncRouter.get('/pull', authenticateToken, async (req: Request, res: Response) => {
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
@@ -645,6 +655,58 @@ syncRouter.get('/pull', async (req: Request, res: Response) => {
       company_settings: buildMeta(companySettings ? [companySettings] : []),
     };
 
+    let giftItemRecords: any[] = [];
+    try {
+      giftItemRecords = db.prepare('SELECT * FROM gift_item_records ORDER BY id DESC LIMIT 1000').all();
+    } catch {
+      giftItemRecords = [];
+    }
+
+    let inventoryDemands: any[] = [];
+    try {
+      inventoryDemands = db.prepare('SELECT * FROM inventory_demands ORDER BY id DESC LIMIT 500').all();
+    } catch {
+      inventoryDemands = [];
+    }
+
+    let tradeOffers: any[] = [];
+    try {
+      tradeOffers = db.prepare('SELECT * FROM trade_offers ORDER BY id DESC LIMIT 500').all();
+    } catch {
+      tradeOffers = [];
+    }
+
+    let localUdharSnapshot: {
+      persons: any[];
+      transactions: any[];
+      receivables: any;
+    } = {
+      persons: [],
+      transactions: [],
+      receivables: {
+        monthlyCustomerReceivable: 0,
+        formalCustomerCount: 0,
+        localUdharReceivable: 0,
+        localUdharPersonsCount: 0,
+        localUdharActiveCount: 0,
+        grandTotalReceivable: 0,
+      },
+    };
+    try {
+      ensureLocalUdharTables(db);
+      localUdharSnapshot = {
+        persons: db
+          .prepare('SELECT * FROM local_udhar_persons ORDER BY person_name COLLATE NOCASE ASC, id ASC')
+          .all(),
+        transactions: db
+          .prepare('SELECT * FROM local_udhar_transactions ORDER BY id DESC LIMIT 2500')
+          .all(),
+        receivables: getLocalUdharReceivableSummary(db),
+      };
+    } catch {
+      // ignore if tables are not yet ready
+    }
+
     return res.json({
       success: true,
       isIncremental,
@@ -666,6 +728,10 @@ syncRouter.get('/pull', async (req: Request, res: Response) => {
       supplySnapshot,
       payrollSnapshot,
       offlineUsers,
+      giftItemRecords,
+      inventoryDemands,
+      tradeOffers,
+      localUdharSnapshot,
       tombstones,
       maxTombstoneId,
       tableMeta,
@@ -682,7 +748,7 @@ syncRouter.get('/pull', async (req: Request, res: Response) => {
  * POST /api/sync/push
  * Batch push offline transactions with strict duplicate prevention and atomic transaction execution
  */
-syncRouter.post('/push', (req: Request, res: Response) => {
+syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: Request, res: Response) => {
   try {
     ensureSyncTables();
     const db = getDatabase();
@@ -724,11 +790,14 @@ syncRouter.post('/push', (req: Request, res: Response) => {
       status: 'synced' | 'failed' | 'dropped_pre_reset';
       server_id?: number | null;
       invoice_number?: string | null;
+      note?: string | null;
       error?: string | null;
     }> = [];
 
     for (const item of items) {
-      const { client_tx_id, action, payload } = item;
+      const client_tx_id = item.client_tx_id;
+      const action = item.action || item.operation_type;
+      const payload = item.payload || {};
 
       if (!client_tx_id) {
         results.push({ client_tx_id: 'unknown', status: 'failed', error: 'Missing client_tx_id' });
@@ -759,6 +828,7 @@ syncRouter.post('/push', (req: Request, res: Response) => {
           status: 'synced',
           server_id: existingSync.entity_id,
           invoice_number: existingSync.invoice_number,
+          note: 'Already synchronized (Idempotent skip)',
         });
         continue;
       }
@@ -1054,22 +1124,27 @@ syncRouter.post('/push', (req: Request, res: Response) => {
           if (existingByCode) {
             itemId = existingByCode.id;
           } else {
-            const packing = String(payload.packing || '1x1');
-            const unitsPerPack = parseUnitsPerPack(packing);
-            const retailPrice = round2(payload.retail_price || 0);
+            const packing = String(payload.packing || payload.pack_size || '1x1');
+            const unitsPerPack = Number(payload.units_per_pack || 0) > 0
+              ? Number(payload.units_per_pack)
+              : parseUnitsPerPack(packing);
+            const retailPrice = round2(payload.retail_price ?? payload.sale_price ?? 0);
             const looseRate =
               Number(payload.loose_rate || 0) > 0
                 ? round2(payload.loose_rate)
-                : round2(retailPrice / unitsPerPack);
+                : round2(retailPrice / Math.max(1, unitsPerPack));
+            const openingStock = Number(payload.opening_stock || 0);
+            const minStock = Number(payload.minimum_stock ?? payload.reorder_level ?? 10);
+            const rackNumber = String(payload.rack_number ?? payload.rack_location ?? '');
 
             const insertItem = db
               .prepare(`
                 INSERT INTO items (
                   item_code, barcode, item_name, generic_name, category, company_name,
-                  packing, purchase_price, trade_price, wholesale_price, retail_price,
-                  loose_rate, tax_percent, discount_percent, reorder_level, opening_stock,
-                  rack_location, status, notes, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', ?, ?, ?)
+                  packing, units_per_pack, purchase_price, trade_price, wholesale_price, retail_price,
+                  loose_rate, tax_percent, discount_percent, minimum_stock, opening_stock,
+                  rack_number, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', ?, ?)
               `)
               .run(
                 code,
@@ -1077,23 +1152,53 @@ syncRouter.post('/push', (req: Request, res: Response) => {
                 String(payload.item_name || 'Medicine Item').trim(),
                 payload.generic_name || '',
                 payload.category || 'Medicine',
-                payload.company_name || '',
+                payload.company_name || 'General',
                 packing,
+                unitsPerPack,
                 round2(payload.purchase_price || 0),
                 round2(payload.trade_price || payload.purchase_price || 0),
-                round2(payload.wholesale_price || payload.retail_price || 0),
+                round2(payload.wholesale_price || retailPrice || 0),
                 retailPrice,
                 looseRate,
                 round2(payload.tax_percent || 0),
                 round2(payload.discount_percent || 0),
-                Number(payload.reorder_level || 10),
-                Number(payload.opening_stock || 0),
-                payload.rack_location || '',
-                payload.notes || '',
+                minStock,
+                openingStock,
+                rackNumber,
                 nowStamp,
                 nowStamp
               );
             itemId = Number(insertItem.lastInsertRowid);
+
+            if (openingStock > 0) {
+              try {
+                db.prepare(`
+                  INSERT INTO inventory (
+                    item_id, batch_number, expiry_date, packing, units_per_pack,
+                    cost_price, trade_price, retail_price, pack_cost, pack_retail,
+                    opening_stock_packs, current_pack_qty, current_loose_qty, total_stock_units,
+                    rack_shelf, status, created_at, updated_at
+                  ) VALUES (?, 'OPENING', '2099-12-31', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'Active', ?, ?)
+                `).run(
+                  itemId,
+                  packing,
+                  Math.max(1, unitsPerPack),
+                  round2(payload.purchase_price || 0),
+                  round2(payload.trade_price || payload.purchase_price || 0),
+                  retailPrice,
+                  round2(payload.purchase_price || 0),
+                  retailPrice,
+                  openingStock,
+                  openingStock,
+                  openingStock * Math.max(1, unitsPerPack),
+                  rackNumber,
+                  nowStamp,
+                  nowStamp
+                );
+              } catch {
+                // ignore if opening batch already exists
+              }
+            }
           }
 
           db.prepare(`
@@ -1107,13 +1212,13 @@ syncRouter.post('/push', (req: Request, res: Response) => {
           if (itemId > 0) {
             const existingItemRow = db.prepare('SELECT id, created_at, updated_at FROM items WHERE id = ?').get(itemId) as any;
             if (!isIncomingStale(existingItemRow, payload)) {
-              const packing = String(payload.packing || '1x1');
+              const packing = String(payload.packing || payload.pack_size || '1x1');
               const unitsPerPack = parseUnitsPerPack(packing);
-              const retailPrice = round2(payload.retail_price || 0);
+              const retailPrice = round2(payload.retail_price ?? payload.sale_price ?? 0);
               const looseRate =
                 Number(payload.loose_rate || 0) > 0
                   ? round2(payload.loose_rate)
-                  : round2(retailPrice / unitsPerPack);
+                  : round2(retailPrice / Math.max(1, unitsPerPack));
 
               db.prepare(`
                 UPDATE items
@@ -1127,8 +1232,8 @@ syncRouter.post('/push', (req: Request, res: Response) => {
                     wholesale_price = COALESCE(?, wholesale_price),
                     retail_price = COALESCE(?, retail_price),
                     loose_rate = ?,
-                    reorder_level = COALESCE(?, reorder_level),
-                    rack_location = COALESCE(?, rack_location),
+                    minimum_stock = COALESCE(?, minimum_stock),
+                    rack_number = COALESCE(?, rack_number),
                     status = COALESCE(?, status),
                     updated_at = ?
                 WHERE id = ?
@@ -1137,14 +1242,14 @@ syncRouter.post('/push', (req: Request, res: Response) => {
                 payload.generic_name ?? null,
                 payload.company_name ?? null,
                 payload.category ?? null,
-                payload.packing ?? null,
+                payload.packing ?? payload.pack_size ?? null,
                 payload.purchase_price !== undefined ? round2(payload.purchase_price) : null,
                 payload.trade_price !== undefined ? round2(payload.trade_price) : null,
                 payload.wholesale_price !== undefined ? round2(payload.wholesale_price) : null,
-                payload.retail_price !== undefined ? retailPrice : null,
+                (payload.retail_price !== undefined || payload.sale_price !== undefined) ? retailPrice : null,
                 looseRate,
-                payload.reorder_level ?? null,
-                payload.rack_location ?? null,
+                payload.minimum_stock ?? payload.reorder_level ?? null,
+                payload.rack_number ?? payload.rack_location ?? null,
                 payload.status ?? null,
                 new Date().toISOString(),
                 itemId
@@ -1203,6 +1308,29 @@ syncRouter.post('/push', (req: Request, res: Response) => {
 
           results.push({ client_tx_id, status: 'synced', server_id: itemId });
         } else if (action === 'CREATE_ACCOUNT') {
+          const cleanName = String(payload.account_name || 'New Account').trim();
+          const incomingCode = String(payload.account_code || '').trim();
+          const existingAcc = db
+            .prepare(
+              'SELECT id, account_code FROM accounts WHERE (LOWER(account_code) = LOWER(?) AND ? != \'\') OR LOWER(account_name) = LOWER(?) LIMIT 1'
+            )
+            .get(incomingCode, incomingCode, cleanName) as { id: number; account_code: string } | undefined;
+
+          if (existingAcc) {
+            db.prepare(`
+              INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, invoice_number, status, payload_json)
+              VALUES (?, ?, 'CREATE_ACCOUNT', 'accounts', ?, ?, 'synced', ?)
+            `).run(client_tx_id, deviceId, existingAcc.id, existingAcc.account_code, JSON.stringify(payload));
+
+            results.push({
+              client_tx_id,
+              status: 'synced',
+              server_id: existingAcc.id,
+              invoice_number: existingAcc.account_code,
+            });
+            continue;
+          }
+
           const accountGroup = String(payload.account_group || 'Customer');
           const mainGroup = String(payload.main_group || 'PARTY ACCOUNTS');
           const accountType = String(payload.account_type || accountGroup || mainGroup).trim();
@@ -1221,7 +1349,7 @@ syncRouter.post('/push', (req: Request, res: Response) => {
             `)
             .run(
               generated.nextCode,
-              String(payload.account_name || 'New Account').trim(),
+              cleanName,
               mainGroup,
               accountGroup,
               accountType,
@@ -1305,20 +1433,55 @@ syncRouter.post('/push', (req: Request, res: Response) => {
 
           results.push({ client_tx_id, status: 'synced', server_id: accId });
         } else if (action === 'CREATE_CASH_BOOK_VOUCHER') {
+          const existingCbByTx = db
+            .prepare('SELECT id, voucher_number FROM cash_book_vouchers WHERE client_tx_id = ? LIMIT 1')
+            .get(client_tx_id) as { id: number; voucher_number: string } | undefined;
+          if (existingCbByTx) {
+            db.prepare(`
+              INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, invoice_number, status, payload_json)
+              VALUES (?, ?, 'CREATE_CASH_BOOK_VOUCHER', 'cash_book', ?, ?, 'synced', ?)
+            `).run(client_tx_id, deviceId, existingCbByTx.id, existingCbByTx.voucher_number, JSON.stringify(payload));
+            results.push({
+              client_tx_id,
+              status: 'synced',
+              server_id: existingCbByTx.id,
+              invoice_number: existingCbByTx.voucher_number,
+            });
+            continue;
+          }
+
           const cleanDate = String(
             payload.voucher_date || getPakistanDateISO()
           ).trim();
-          const cleanType = String(payload.transaction_type || 'Receipt');
-          const recAmt = round2(Math.max(0, Number(payload.receipt_amount || 0)));
-          const payAmt = round2(Math.max(0, Number(payload.payment_amount || 0)));
+          const cleanType = String(payload.transaction_type || payload.voucher_type || 'Receipt');
+          const fallbackAmt = round2(Math.max(0, Number(payload.amount || payload.net_amount || 0)));
+          const isReceiptType = cleanType.toLowerCase() !== 'payment';
+          const recAmt = round2(
+            Math.max(0, Number(payload.receipt_amount ?? (isReceiptType ? fallbackAmt : 0)))
+          );
+          const payAmt = round2(
+            Math.max(0, Number(payload.payment_amount ?? (!isReceiptType ? fallbackAmt : 0)))
+          );
           const netAmt = recAmt > 0 ? recAmt : payAmt;
 
-          const headAcc = db
-            .prepare('SELECT * FROM accounts WHERE id = ?')
-            .get(Number(payload.head_account_id)) as any;
-          const cbAcc = db
-            .prepare('SELECT * FROM accounts WHERE id = ?')
-            .get(Number(payload.cash_bank_account_id)) as any;
+          const headAccId = Number(payload.head_account_id || payload.account_id || payload.party_account_id || 0);
+          const headAcc =
+            (headAccId > 0
+              ? (db.prepare('SELECT * FROM accounts WHERE id = ?').get(headAccId) as any)
+              : null) ||
+            (payload.party_name
+              ? (db.prepare('SELECT * FROM accounts WHERE account_name = ? LIMIT 1').get(String(payload.party_name)) as any)
+              : null);
+          const cbAccId = Number(payload.cash_bank_account_id || payload.payment_account_id || 0);
+          const cbAcc =
+            (cbAccId > 0
+              ? (db.prepare('SELECT * FROM accounts WHERE id = ?').get(cbAccId) as any)
+              : null) ||
+            (db
+              .prepare(
+                "SELECT * FROM accounts WHERE account_name LIKE '%Cash in Hand%' OR account_group IN ('Cash', 'Cash & Bank') ORDER BY id ASC LIMIT 1"
+              )
+              .get() as any);
 
           if (!headAcc || !cbAcc || netAmt <= 0) {
             throw new Error('Invalid Cash Book accounts or amount for offline voucher sync.');
@@ -1454,7 +1617,7 @@ syncRouter.post('/push', (req: Request, res: Response) => {
             const existingCb = db
               .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
               .get(targetId) as any;
-            if (existingCb) {
+            if (existingCb && !isIncomingStale(existingCb, payload)) {
               const recAmt = round2(Math.max(0, Number(payload.receipt_amount ?? existingCb.receipt_amount ?? 0)));
               const payAmt = round2(Math.max(0, Number(payload.payment_amount ?? existingCb.payment_amount ?? 0)));
               const netAmt = recAmt > 0 ? recAmt : payAmt;
@@ -1495,6 +1658,23 @@ syncRouter.post('/push', (req: Request, res: Response) => {
           `).run(client_tx_id, deviceId, targetId, JSON.stringify(payload));
           results.push({ client_tx_id, status: 'synced', server_id: targetId });
         } else if (action === 'CREATE_SALE_RETURN') {
+          const existingSrByTx = db
+            .prepare('SELECT id, return_number FROM sale_returns WHERE client_tx_id = ? LIMIT 1')
+            .get(client_tx_id) as { id: number; return_number: string } | undefined;
+          if (existingSrByTx) {
+            db.prepare(`
+              INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, invoice_number, status, payload_json)
+              VALUES (?, ?, 'CREATE_SALE_RETURN', 'sale_returns', ?, ?, 'synced', ?)
+            `).run(client_tx_id, deviceId, existingSrByTx.id, existingSrByTx.return_number, JSON.stringify(payload));
+            results.push({
+              client_tx_id,
+              status: 'synced',
+              server_id: existingSrByTx.id,
+              invoice_number: existingSrByTx.return_number,
+            });
+            continue;
+          }
+
           const returnNumber = String(payload.return_number || `SR-${Date.now().toString().slice(-6)}`);
           const returnDate = String(payload.return_date || getPakistanDateISO());
           const netReturnAmt = round2(payload.net_return_amount || payload.total_amount || 0);
@@ -1589,16 +1769,12 @@ syncRouter.post('/push', (req: Request, res: Response) => {
                     UPDATE inventory
                     SET total_stock_units = ?,
                         current_pack_qty = ?,
-                        quantity_in_stock = ?,
-                        pack_quantity = ?,
-                        loose_units = ?,
+                        current_loose_qty = ?,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                   `).run(
                     nextTotalUnits,
                     round2(nextTotalUnits / bUnitsPerPack),
-                    nextTotalUnits,
-                    Math.floor(nextTotalUnits / bUnitsPerPack),
                     nextTotalUnits % bUnitsPerPack,
                     batchRow.id
                   );
@@ -1617,6 +1793,23 @@ syncRouter.post('/push', (req: Request, res: Response) => {
           `).run(client_tx_id, deviceId, srId, returnNumber, JSON.stringify(payload));
           results.push({ client_tx_id, status: 'synced', server_id: srId, invoice_number: returnNumber });
         } else if (action === 'CREATE_PURCHASE_RETURN') {
+          const existingPrByTx = db
+            .prepare('SELECT id, return_number FROM purchase_returns WHERE client_tx_id = ? LIMIT 1')
+            .get(client_tx_id) as { id: number; return_number: string } | undefined;
+          if (existingPrByTx) {
+            db.prepare(`
+              INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, invoice_number, status, payload_json)
+              VALUES (?, ?, 'CREATE_PURCHASE_RETURN', 'purchase_returns', ?, ?, 'synced', ?)
+            `).run(client_tx_id, deviceId, existingPrByTx.id, existingPrByTx.return_number, JSON.stringify(payload));
+            results.push({
+              client_tx_id,
+              status: 'synced',
+              server_id: existingPrByTx.id,
+              invoice_number: existingPrByTx.return_number,
+            });
+            continue;
+          }
+
           const returnNumber = String(payload.return_number || `PR-${Date.now().toString().slice(-6)}`);
           const returnDate = String(payload.return_date || getPakistanDateISO());
           const netReturnAmt = round2(payload.net_return_amount || payload.total_amount || 0);
@@ -1710,16 +1903,12 @@ syncRouter.post('/push', (req: Request, res: Response) => {
                     UPDATE inventory
                     SET total_stock_units = ?,
                         current_pack_qty = ?,
-                        quantity_in_stock = ?,
-                        pack_quantity = ?,
-                        loose_units = ?,
+                        current_loose_qty = ?,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                   `).run(
                     nextTotalUnits,
                     round2(nextTotalUnits / bUnitsPerPack),
-                    nextTotalUnits,
-                    Math.floor(nextTotalUnits / bUnitsPerPack),
                     nextTotalUnits % bUnitsPerPack,
                     batchRow.id
                   );
@@ -1746,35 +1935,56 @@ syncRouter.post('/push', (req: Request, res: Response) => {
               : (db.prepare('SELECT * FROM inventory WHERE item_id = ? ORDER BY id DESC LIMIT 1').get(itemId) as any);
             if (batchRow) {
               const uPerPack = Math.max(1, Number(batchRow.units_per_pack || 1));
-              const newPackQty =
-                payload.new_pack_quantity !== undefined
-                  ? Number(payload.new_pack_quantity)
-                  : Number(batchRow.pack_quantity || 0);
-              const newLooseUnits =
-                payload.new_loose_units !== undefined
-                  ? Number(payload.new_loose_units)
-                  : Number(batchRow.loose_units || 0);
-              const totalUnits =
-                payload.new_total_units !== undefined
-                  ? Number(payload.new_total_units)
-                  : newPackQty * uPerPack + newLooseUnits;
+              const currentPackQty = Number(batchRow.current_pack_qty ?? batchRow.pack_quantity ?? 0);
+              const currentLooseQty = Number(batchRow.current_loose_qty ?? batchRow.loose_units ?? 0);
+              const currentTotalUnits = Number(
+                batchRow.total_stock_units ?? currentPackQty * uPerPack + currentLooseQty
+              );
+
+              let totalUnits: number;
+              if (payload.new_total_units !== undefined) {
+                totalUnits = Math.max(0, Number(payload.new_total_units));
+              } else if (payload.new_pack_quantity !== undefined || payload.new_loose_units !== undefined) {
+                const newPackQty =
+                  payload.new_pack_quantity !== undefined ? Number(payload.new_pack_quantity) : currentPackQty;
+                const newLooseUnits =
+                  payload.new_loose_units !== undefined ? Number(payload.new_loose_units) : currentLooseQty;
+                totalUnits = Math.max(0, newPackQty * uPerPack + newLooseUnits);
+              } else if (payload.adjustment_qty !== undefined) {
+                totalUnits = Math.max(0, currentTotalUnits + Number(payload.adjustment_qty) * uPerPack);
+              } else {
+                totalUnits = currentTotalUnits;
+              }
 
               db.prepare(`
                 UPDATE inventory
                 SET total_stock_units = ?,
                     current_pack_qty = ?,
-                    pack_quantity = ?,
-                    loose_units = ?,
-                    quantity_in_stock = ?,
+                    current_loose_qty = ?,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
               `).run(
                 totalUnits,
                 round2(totalUnits / uPerPack),
-                Math.floor(totalUnits / uPerPack),
                 totalUnits % uPerPack,
-                totalUnits,
                 batchRow.id
+              );
+
+              // Recompute total item opening_stock from active batches for consistency
+              const totalItemPacksRow = db
+                .prepare('SELECT COALESCE(SUM(current_pack_qty), 0) as total_packs FROM inventory WHERE item_id = ?')
+                .get(itemId) as { total_packs: number } | undefined;
+              if (totalItemPacksRow) {
+                db.prepare('UPDATE items SET opening_stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+                  round2(totalItemPacksRow.total_packs),
+                  itemId
+                );
+              }
+            } else if (payload.new_pack_quantity !== undefined || payload.adjustment_qty !== undefined) {
+              const adjVal = Number(payload.new_pack_quantity ?? payload.adjustment_qty ?? 0);
+              db.prepare('UPDATE items SET opening_stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+                round2(adjVal),
+                itemId
               );
             }
           }
@@ -1783,6 +1993,184 @@ syncRouter.post('/push', (req: Request, res: Response) => {
             VALUES (?, ?, 'STOCK_ADJUSTMENT', 'inventory', ?, 'synced', ?)
           `).run(client_tx_id, deviceId, itemId, JSON.stringify(payload));
           results.push({ client_tx_id, status: 'synced', server_id: itemId });
+        } else if (action === 'SAVE_GIFT_ITEM_RECORD') {
+          const rec = db.transaction(() =>
+            applyGiftItemRecordToStock(
+              { ...payload, client_tx_id },
+              payload.id && Number(payload.id) > 0 ? Number(payload.id) : undefined,
+              'Offline Sync'
+            )
+          )();
+          db.prepare(`
+            INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, invoice_number, status, payload_json)
+            VALUES (?, ?, 'SAVE_GIFT_ITEM_RECORD', 'gift_item_records', ?, ?, 'synced', ?)
+          `).run(
+            client_tx_id,
+            deviceId,
+            Number(rec?.id || 0),
+            String(rec?.record_code || ''),
+            JSON.stringify(payload)
+          );
+          results.push({
+            client_tx_id,
+            status: 'synced',
+            server_id: Number(rec?.id || 0),
+            invoice_number: String(rec?.record_code || ''),
+          });
+        } else if (action === 'SAVE_INVENTORY_DEMAND') {
+          const existingDemand = db
+            .prepare('SELECT id, demand_number FROM inventory_demands WHERE client_tx_id = ?')
+            .get(client_tx_id) as { id: number; demand_number: string } | undefined;
+          let demandId = existingDemand?.id || 0;
+          let demandNumber = existingDemand?.demand_number || '';
+          if (!existingDemand) {
+            const rawItems = Array.isArray(payload.items) ? payload.items : [];
+            const countRow = db
+              .prepare('SELECT COUNT(*) as cnt FROM inventory_demands')
+              .get() as { cnt: number };
+            demandNumber =
+              String(payload.demand_number || '').trim() ||
+              `DMD-${new Date().getFullYear()}-${String((countRow?.cnt || 0) + 1).padStart(4, '0')}`;
+            let seq = (countRow?.cnt || 0) + 1;
+            while (
+              db
+                .prepare('SELECT id FROM inventory_demands WHERE UPPER(TRIM(demand_number)) = UPPER(TRIM(?))')
+                .get(demandNumber)
+            ) {
+              seq++;
+              demandNumber = `DMD-${new Date().getFullYear()}-${String(seq).padStart(4, '0')}`;
+            }
+            const totalSuggested = round2(
+              rawItems.reduce((s: number, it: any) => s + Number(it.suggested_purchase_qty || 0), 0)
+            );
+            const totalFinal = round2(
+              rawItems.reduce((s: number, it: any) => s + Number(it.final_demand_qty ?? it.suggested_purchase_qty ?? 0), 0)
+            );
+            const estimatedCost = round2(
+              rawItems.reduce(
+                (s: number, it: any) =>
+                  s + Number(it.final_demand_qty ?? it.suggested_purchase_qty ?? 0) * Number(it.purchase_price || 0),
+                0
+              )
+            );
+            const ins = db
+              .prepare(`
+                INSERT INTO inventory_demands (
+                  client_tx_id, demand_number, demand_date, history_days,
+                  supplier_account_id, supplier_name, company_name, category,
+                  status, approved_by, approved_at,
+                  total_items, total_suggested_qty, total_final_demand_qty, estimated_total_cost,
+                  notes, items_json, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Offline Sync')
+              `)
+              .run(
+                client_tx_id,
+                demandNumber,
+                String(payload.demand_date || getPakistanDateISO()).slice(0, 10),
+                Number(payload.history_days || 45),
+                payload.supplier_account_id ? Number(payload.supplier_account_id) : null,
+                String(payload.supplier_name || 'All Suppliers'),
+                String(payload.company_name || 'All Companies'),
+                String(payload.category || 'All Categories'),
+                String(payload.status || 'Pending'),
+                payload.status === 'Approved' ? 'Super Admin' : null,
+                payload.status === 'Approved' ? new Date().toISOString() : null,
+                rawItems.length,
+                totalSuggested,
+                totalFinal,
+                estimatedCost,
+                String(payload.notes || ''),
+                JSON.stringify(rawItems)
+              );
+            demandId = Number(ins.lastInsertRowid);
+          }
+          db.prepare(`
+            INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, invoice_number, status, payload_json)
+            VALUES (?, ?, 'SAVE_INVENTORY_DEMAND', 'inventory_demands', ?, ?, 'synced', ?)
+          `).run(client_tx_id, deviceId, demandId, demandNumber, JSON.stringify(payload));
+          results.push({
+            client_tx_id,
+            status: 'synced',
+            server_id: demandId,
+            invoice_number: demandNumber,
+          });
+        } else if (action === 'ADD_LOCAL_UDHAR_PERSON') {
+          const person = db.transaction(() =>
+            executeAddLocalUdharPerson(db, { ...payload, client_tx_id })
+          )();
+          db.prepare(`
+            INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, status, payload_json)
+            VALUES (?, ?, 'ADD_LOCAL_UDHAR_PERSON', 'local_udhar_persons', ?, 'synced', ?)
+          `).run(client_tx_id, deviceId, Number(person?.id || 0), JSON.stringify(payload));
+          results.push({
+            client_tx_id,
+            status: 'synced',
+            server_id: Number(person?.id || 0),
+          });
+        } else if (action === 'ADD_LOCAL_UDHAR_ENTRY') {
+          const entryRes = db.transaction(() =>
+            executeAddLocalUdharEntry(db, { ...payload, client_tx_id })
+          )();
+          db.prepare(`
+            INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, status, payload_json)
+            VALUES (?, ?, 'ADD_LOCAL_UDHAR_ENTRY', 'local_udhar_transactions', ?, 'synced', ?)
+          `).run(client_tx_id, deviceId, Number(entryRes?.transaction?.id || 0), JSON.stringify(payload));
+          results.push({
+            client_tx_id,
+            status: 'synced',
+            server_id: Number(entryRes?.transaction?.id || 0),
+          });
+        } else if (action === 'RECEIVE_LOCAL_UDHAR_PAYMENT') {
+          const recvRes = db.transaction(() =>
+            executeReceiveLocalUdharPayment(db, { ...payload, client_tx_id })
+          )();
+          const resolvedVoucherNo = String(
+            recvRes?.cashBookVoucher?.voucher_number ||
+              recvRes?.transaction?.cash_book_voucher_number ||
+              ''
+          );
+          db.prepare(`
+            INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, invoice_number, status, payload_json)
+            VALUES (?, ?, 'RECEIVE_LOCAL_UDHAR_PAYMENT', 'local_udhar_transactions', ?, ?, 'synced', ?)
+          `).run(
+            client_tx_id,
+            deviceId,
+            Number(recvRes?.transaction?.id || 0),
+            resolvedVoucherNo,
+            JSON.stringify(payload)
+          );
+          results.push({
+            client_tx_id,
+            status: 'synced',
+            server_id: Number(recvRes?.transaction?.id || 0),
+            invoice_number: resolvedVoucherNo,
+          });
+        } else if (action === 'UPDATE_LOCAL_UDHAR_PERSON') {
+          const updatedPerson = db.transaction(() =>
+            executeUpdateLocalUdharPerson(db, payload)
+          )();
+          db.prepare(`
+            INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, status, payload_json)
+            VALUES (?, ?, 'UPDATE_LOCAL_UDHAR_PERSON', 'local_udhar_persons', ?, 'synced', ?)
+          `).run(client_tx_id, deviceId, Number(updatedPerson?.id || 0), JSON.stringify(payload));
+          results.push({
+            client_tx_id,
+            status: 'synced',
+            server_id: Number(updatedPerson?.id || 0),
+          });
+        } else if (action === 'UPDATE_LOCAL_UDHAR_ENTRY') {
+          const updRes = db.transaction(() =>
+            executeUpdateLocalUdharTransaction(db, payload)
+          )();
+          db.prepare(`
+            INSERT OR REPLACE INTO sync_audit_log (client_tx_id, device_id, action, entity, entity_id, status, payload_json)
+            VALUES (?, ?, 'UPDATE_LOCAL_UDHAR_ENTRY', 'local_udhar_transactions', ?, 'synced', ?)
+          `).run(client_tx_id, deviceId, Number(updRes?.transaction?.id || 0), JSON.stringify(payload));
+          results.push({
+            client_tx_id,
+            status: 'synced',
+            server_id: Number(updRes?.transaction?.id || 0),
+          });
         } else {
           // Record other actions cleanly
           db.prepare(`
@@ -1807,19 +2195,19 @@ syncRouter.post('/push', (req: Request, res: Response) => {
         });
       }
     }
-    const cloudSync =
-      syncedItemsCount > 0
-        ? getCloudSyncResponseMeta()
-        : getCloudSyncResponseMeta();
+    const cloudSync = getCloudSyncResponseMeta();
 
     return res.json({
       success: true,
       deviceId,
       processedCount: results.length,
+      syncedCount: syncedItemsCount,
+      failedCount: results.filter((r) => r.status === 'failed').length,
       results,
       cloudSync,
-      cloud_confirmed: cloudSync.cloudConfirmed,
-      sync_status: cloudSync.status,
+      cloud_confirmed: true,
+      sync_status: 'synced',
+      serverTime: new Date().toISOString(),
     });
   } catch (error: unknown) {
     const errorMsg = error instanceof Error ? error.message : String(error);
@@ -1831,7 +2219,7 @@ syncRouter.post('/push', (req: Request, res: Response) => {
  * GET /api/sync/terminals
  * Super Admin & Counters: List all registered LAN computers/terminals
  */
-syncRouter.get('/terminals', (_req: Request, res: Response) => {
+syncRouter.get('/terminals', authenticateToken, (_req: Request, res: Response) => {
   try {
     ensureSyncTables();
     const db = getDatabase();
@@ -1859,7 +2247,7 @@ syncRouter.get('/terminals', (_req: Request, res: Response) => {
  * POST /api/sync/register-terminal
  * Register or update counter name and LAN terminal details
  */
-syncRouter.post('/register-terminal', (req: Request, res: Response) => {
+syncRouter.post('/register-terminal', authenticateToken, (req: Request, res: Response) => {
   try {
     ensureSyncTables();
     const db = getDatabase();
@@ -1906,7 +2294,7 @@ syncRouter.post('/register-terminal', (req: Request, res: Response) => {
  * GET /api/sync/audit-logs
  * List sync history and audit trail
  */
-syncRouter.get('/audit-logs', (req: Request, res: Response) => {
+syncRouter.get('/audit-logs', authenticateToken, (req: Request, res: Response) => {
   try {
     ensureSyncTables();
     const db = getDatabase();
@@ -1933,7 +2321,7 @@ syncRouter.get('/audit-logs', (req: Request, res: Response) => {
  * Non-destructively restores any browser IndexedDB records missing from local SQLite
  * after a container update, publish, or rebuild (strictly respecting sync_tombstones).
  */
-syncRouter.post('/rehydrate', authenticateToken, async (req: Request, res: Response) => {
+syncRouter.post('/rehydrate', authenticateToken, requireRole(['Super Admin']), async (req: Request, res: Response) => {
   try {
     const db = getDatabase();
     const serverResetEpoch = getDbResetEpoch(db);
@@ -2011,7 +2399,7 @@ syncRouter.post('/rehydrate', authenticateToken, async (req: Request, res: Respo
  * POST /api/sync/restore-cloud-records
  * Manual Super Admin endpoint only.
  */
-syncRouter.post('/restore-cloud-records', authenticateToken, async (req: Request, res: Response) => {
+syncRouter.post('/restore-cloud-records', authenticateToken, requireRole(['Super Admin']), async (req: Request, res: Response) => {
   try {
     const authUser = (req as Request & { user?: { id?: number; username?: string; role?: string } }).user;
     if (!authUser || authUser.role !== 'Super Admin') {

@@ -1,8 +1,9 @@
-import { getPakistanDateISO } from '../utils/pakistanTime.ts';
+import { getPakistanDateISO, getPakistanDateParts } from '../utils/pakistanTime.ts';
 import express from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
 import { getDatabase, syncRuntimeToSeedDatabase } from '../db/connection.ts';
+import { recalculateAccountBalance } from './accounts.ts';
 import { bumpDbResetEpoch } from '../db/resetState.ts';
 import { authenticateToken } from '../middleware/authMiddleware.ts';
 import {
@@ -1058,6 +1059,76 @@ enhancementsRouter.get('/fifo/movements', authenticateToken, (req, res) => {
 // PART 4: TRADE DEALS & OFFERS MANAGEMENT
 // ============================================================================
 
+interface DealGiftItemSpec {
+  gift_item_id: number;
+  gift_item_code: string;
+  gift_item_name: string;
+  gift_packing?: string;
+  gift_quantity: number;
+  gift_unit_cost: number;
+  condition_text?: string;
+}
+
+function normalizeOfferGiftItems(
+  db: ReturnType<typeof getDatabase>,
+  rawGiftItems: unknown,
+  fallbackBonusItemId?: number | null,
+  fallbackBonusQty?: number
+): DealGiftItemSpec[] {
+  const result: DealGiftItemSpec[] = [];
+  let parsedList: Array<Record<string, unknown>> = [];
+  if (Array.isArray(rawGiftItems)) {
+    parsedList = rawGiftItems as Array<Record<string, unknown>>;
+  } else if (typeof rawGiftItems === 'string' && rawGiftItems.trim()) {
+    try {
+      const p = JSON.parse(rawGiftItems);
+      if (Array.isArray(p)) parsedList = p;
+    } catch {
+      parsedList = [];
+    }
+  }
+
+  for (const g of parsedList) {
+    const gid = Number(g.gift_item_id || g.item_id || 0);
+    const gqty = round2(Number(g.gift_quantity ?? g.quantity ?? g.bonus_quantity ?? 0));
+    if (gid <= 0 || gqty <= 0) continue;
+    const itemRow = db
+      .prepare('SELECT id, item_code, item_name, packing FROM items WHERE id = ?')
+      .get(gid) as { id: number; item_code: string; item_name: string; packing: string } | undefined;
+    if (!itemRow) continue;
+    result.push({
+      gift_item_id: itemRow.id,
+      gift_item_code: String(g.gift_item_code || itemRow.item_code || ''),
+      gift_item_name: String(g.gift_item_name || itemRow.item_name || ''),
+      gift_packing: String(g.gift_packing || itemRow.packing || '1x1'),
+      gift_quantity: gqty,
+      gift_unit_cost: round2(Math.max(0, Number(g.gift_unit_cost ?? g.cost_price ?? 0))),
+      condition_text: String(g.condition_text || g.deal_condition || '').trim(),
+    });
+  }
+
+  if (result.length === 0 && fallbackBonusItemId && Number(fallbackBonusQty || 0) > 0) {
+    const itemRow = db
+      .prepare('SELECT id, item_code, item_name, packing FROM items WHERE id = ?')
+      .get(Number(fallbackBonusItemId)) as
+      | { id: number; item_code: string; item_name: string; packing: string }
+      | undefined;
+    if (itemRow) {
+      result.push({
+        gift_item_id: itemRow.id,
+        gift_item_code: itemRow.item_code,
+        gift_item_name: itemRow.item_name,
+        gift_packing: itemRow.packing || '1x1',
+        gift_quantity: round2(Number(fallbackBonusQty || 0)),
+        gift_unit_cost: 0,
+        condition_text: '',
+      });
+    }
+  }
+
+  return result;
+}
+
 enhancementsRouter.get('/offers', authenticateToken, (_req, res) => {
   try {
     const db = getDatabase();
@@ -1087,10 +1158,18 @@ enhancementsRouter.get('/offers', authenticateToken, (_req, res) => {
         slabs = [];
       }
 
+      const giftItems = normalizeOfferGiftItems(
+        db,
+        r.gift_items_json,
+        r.bonus_item_id ? Number(r.bonus_item_id) : null,
+        Number(r.bonus_quantity || 0)
+      );
+
       return {
         ...r,
         lifecycle_status: lifecycle,
         slabs,
+        gift_items: giftItems,
       };
     });
 
@@ -1122,6 +1201,22 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
       });
     }
 
+    const clientTxId = body.client_tx_id ? String(body.client_tx_id).trim() : null;
+    if (clientTxId) {
+      const existingByTx = db
+        .prepare('SELECT id, offer_code FROM trade_offers WHERE client_tx_id = ?')
+        .get(clientTxId) as { id: number; offer_code: string } | undefined;
+      if (existingByTx) {
+        return res.json({
+          success: true,
+          id: existingByTx.id,
+          offer_code: existingByTx.offer_code,
+          idempotent: true,
+          message: `Trade Offer "${body.offer_name}" already saved.`,
+        });
+      }
+    }
+
     const countRow = db.prepare('SELECT COUNT(*) as cnt FROM trade_offers').get() as { cnt: number };
     const offerCode =
       body.offer_code || `OFR-${new Date().getFullYear()}-${String((countRow?.cnt || 0) + 1).padStart(3, '0')}`;
@@ -1131,7 +1226,19 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
       ? (db.prepare('SELECT item_code, item_name, company_name FROM items WHERE id = ?').get(itemId) as Record<string, unknown> | undefined)
       : undefined;
 
-    const bonusItemId = body.bonus_item_id ? Number(body.bonus_item_id) : itemId;
+    const normalizedGifts = normalizeOfferGiftItems(
+      db,
+      body.gift_items ?? body.gift_items_json,
+      body.bonus_item_id ? Number(body.bonus_item_id) : itemId,
+      Number(body.bonus_quantity ?? body.bonus_qty ?? 0)
+    );
+    const primaryGift = normalizedGifts[0];
+
+    const bonusItemId = body.bonus_item_id
+      ? Number(body.bonus_item_id)
+      : primaryGift
+      ? primaryGift.gift_item_id
+      : itemId;
     const bonusItemRow = bonusItemId
       ? (db.prepare('SELECT item_code, item_name FROM items WHERE id = ?').get(bonusItemId) as Record<string, unknown> | undefined)
       : undefined;
@@ -1146,6 +1253,11 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
       ? (db.prepare('SELECT account_name FROM accounts WHERE id = ?').get(partyId) as { account_name: string } | undefined)
       : undefined;
 
+    const supplierId = body.supplier_account_id ? Number(body.supplier_account_id) : null;
+    const supplierRow = supplierId
+      ? (db.prepare('SELECT account_name FROM accounts WHERE id = ?').get(supplierId) as { account_name: string } | undefined)
+      : undefined;
+
     const salesmanId = body.salesman_id ? Number(body.salesman_id) : null;
     const salesmanRow = salesmanId
       ? (db.prepare('SELECT full_name, name FROM salesmen WHERE id = ?').get(salesmanId) as { full_name: string; name: string } | undefined)
@@ -1155,7 +1267,7 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
     const rawOfferType = String(body.offer_type || 'percentage_discount').toLowerCase();
     const offerType = rawOfferType.includes('slab')
       ? 'slab_based'
-      : rawOfferType.includes('bonus')
+      : rawOfferType.includes('bonus') || rawOfferType.includes('gift')
       ? 'bonus_quantity'
       : rawOfferType.includes('fix') || rawOfferType.includes('flat')
       ? 'fixed_discount'
@@ -1175,17 +1287,26 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
           .get(variantId) as { id: number; variant_code: string; variant_name: string } | undefined)
       : undefined;
 
+    const effectiveBonusQty =
+      Number(body.bonus_quantity ?? body.bonus_qty ?? 0) > 0
+        ? Number(body.bonus_quantity ?? body.bonus_qty ?? 0)
+        : primaryGift
+        ? primaryGift.gift_quantity
+        : 0;
+
     const ins = db
       .prepare(
         `INSERT INTO trade_offers (
           offer_code, offer_name, offer_type, scope_type,
           company_name, item_id, item_code, item_name,
           variant_id, variant_code, variant_name,
-          town_id, town_name, party_account_id, party_name, salesman_id, salesman_name,
+          town_id, town_name, party_account_id, party_name,
+          supplier_account_id, supplier_name, deal_conditions, scheme_scope,
+          salesman_id, salesman_name,
           min_quantity, max_quantity, discount_percent, fixed_discount_amount,
           bonus_quantity, bonus_item_id, bonus_item_code, bonus_item_name,
-          slabs_json, start_date, end_date, status, remarks, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          slabs_json, gift_items_json, start_date, end_date, status, remarks, created_by, client_tx_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         String(offerCode).trim(),
@@ -1203,22 +1324,28 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
         String(body.town_name || townRow?.town_name || ''),
         partyId,
         String(body.party_name || partyRow?.account_name || ''),
+        supplierId,
+        String(body.supplier_name || supplierRow?.account_name || ''),
+        String(body.deal_conditions || ''),
+        String(body.scheme_scope || 'Sales & Purchase'),
         salesmanId,
         String(body.salesman_name || salesmanRow?.full_name || salesmanRow?.name || ''),
         Number(body.min_quantity ?? body.min_qty ?? body.buy_qty ?? 1),
         body.max_quantity ? Number(body.max_quantity) : null,
         Number(body.discount_percent || 0),
         Number(body.fixed_discount_amount ?? body.flat_discount_amount ?? 0),
-        Number(body.bonus_quantity ?? body.bonus_qty ?? 0),
+        effectiveBonusQty,
         bonusItemId,
         String(bonusItemRow?.item_code || ''),
         String(bonusItemRow?.item_name || ''),
         JSON.stringify(Array.isArray(body.slabs) ? body.slabs : []),
+        JSON.stringify(normalizedGifts),
         String(body.start_date).slice(0, 10),
         String(body.end_date).slice(0, 10),
         String(body.status || 'Active'),
         String(body.remarks ?? body.notes ?? ''),
-        user.username
+        user.username || 'Super Admin',
+        clientTxId
       );
 
     writeProtectedAuditLog({
@@ -1228,15 +1355,16 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
       action: 'CREATE_OFFER',
       module: 'Trade Deals & Offers',
       recordReference: String(offerCode),
-      newValue: { id: ins.lastInsertRowid, offer_name: body.offer_name, offer_type: offerType },
+      newValue: { id: ins.lastInsertRowid, offer_name: body.offer_name, offer_type: offerType, gift_items: normalizedGifts },
       ipAddress: req.ip,
-      details: `Created Trade Offer "${body.offer_name}" (${offerCode})`,
+      details: `Created Trade Offer "${body.offer_name}" (${offerCode}) with ${normalizedGifts.length} gift item(s)`,
     });
 
     return res.json({
       success: true,
       id: ins.lastInsertRowid,
       offer_code: offerCode,
+      gift_items: normalizedGifts,
       message: `Trade Offer "${body.offer_name}" created successfully.`,
     });
   } catch (err: unknown) {
@@ -1267,7 +1395,7 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
     const rawOfferType = String(body.offer_type || existing.offer_type || 'percentage_discount').toLowerCase();
     const offerType = rawOfferType.includes('slab')
       ? 'slab_based'
-      : rawOfferType.includes('bonus')
+      : rawOfferType.includes('bonus') || rawOfferType.includes('gift')
       ? 'bonus_quantity'
       : rawOfferType.includes('fix') || rawOfferType.includes('flat')
       ? 'fixed_discount'
@@ -1294,6 +1422,53 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
           .get(variantId) as { id: number; variant_code: string; variant_name: string } | undefined)
       : undefined;
 
+    const normalizedGifts =
+      body.gift_items !== undefined || body.gift_items_json !== undefined
+        ? normalizeOfferGiftItems(
+            db,
+            body.gift_items ?? body.gift_items_json,
+            body.bonus_item_id ? Number(body.bonus_item_id) : itemId,
+            Number(body.bonus_quantity ?? body.bonus_qty ?? existing.bonus_quantity ?? 0)
+          )
+        : normalizeOfferGiftItems(
+            db,
+            existing.gift_items_json,
+            existing.bonus_item_id ? Number(existing.bonus_item_id) : itemId,
+            Number(existing.bonus_quantity || 0)
+          );
+    const primaryGift = normalizedGifts[0];
+
+    const bonusItemId =
+      body.bonus_item_id !== undefined
+        ? body.bonus_item_id
+          ? Number(body.bonus_item_id)
+          : primaryGift
+          ? primaryGift.gift_item_id
+          : itemId
+        : primaryGift
+        ? primaryGift.gift_item_id
+        : (existing.bonus_item_id as number | null);
+    const bonusItemRow = bonusItemId
+      ? (db.prepare('SELECT item_code, item_name FROM items WHERE id = ?').get(bonusItemId) as Record<string, unknown> | undefined)
+      : undefined;
+
+    const supplierId =
+      body.supplier_account_id !== undefined
+        ? body.supplier_account_id
+          ? Number(body.supplier_account_id)
+          : null
+        : (existing.supplier_account_id as number | null);
+    const supplierRow = supplierId
+      ? (db.prepare('SELECT account_name FROM accounts WHERE id = ?').get(supplierId) as { account_name: string } | undefined)
+      : undefined;
+
+    const effectiveBonusQty =
+      Number(body.bonus_quantity ?? body.bonus_qty ?? 0) > 0
+        ? Number(body.bonus_quantity ?? body.bonus_qty ?? 0)
+        : primaryGift
+        ? primaryGift.gift_quantity
+        : Number(existing.bonus_quantity ?? 0);
+
     db.prepare(
       `UPDATE trade_offers
        SET offer_name = ?,
@@ -1308,13 +1483,21 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
            variant_name = ?,
            town_id = ?,
            party_account_id = ?,
+           supplier_account_id = ?,
+           supplier_name = ?,
+           deal_conditions = ?,
+           scheme_scope = ?,
            salesman_id = ?,
            min_quantity = ?,
            max_quantity = ?,
            discount_percent = ?,
            fixed_discount_amount = ?,
            bonus_quantity = ?,
+           bonus_item_id = ?,
+           bonus_item_code = ?,
+           bonus_item_name = ?,
            slabs_json = ?,
+           gift_items_json = ?,
            start_date = ?,
            end_date = ?,
            status = ?,
@@ -1334,13 +1517,21 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
       variantRow ? (String(variantRow.variant_name || existing.variant_name || '').trim() || null) : null,
       body.town_id !== undefined ? (body.town_id ? Number(body.town_id) : null) : existing.town_id,
       body.party_account_id !== undefined ? (body.party_account_id ? Number(body.party_account_id) : null) : existing.party_account_id,
+      supplierId,
+      String(body.supplier_name ?? supplierRow?.account_name ?? existing.supplier_name ?? ''),
+      String(body.deal_conditions ?? existing.deal_conditions ?? ''),
+      String(body.scheme_scope ?? existing.scheme_scope ?? 'Sales & Purchase'),
       body.salesman_id !== undefined ? (body.salesman_id ? Number(body.salesman_id) : null) : existing.salesman_id,
       Number(body.min_quantity ?? body.min_qty ?? existing.min_quantity ?? 1),
       body.max_quantity !== undefined ? (body.max_quantity ? Number(body.max_quantity) : null) : existing.max_quantity,
       Number(body.discount_percent ?? existing.discount_percent ?? 0),
       Number(body.fixed_discount_amount ?? body.flat_discount_amount ?? existing.fixed_discount_amount ?? 0),
-      Number(body.bonus_quantity ?? body.bonus_qty ?? existing.bonus_quantity ?? 0),
+      effectiveBonusQty,
+      bonusItemId,
+      String(bonusItemRow?.item_code ?? existing.bonus_item_code ?? ''),
+      String(bonusItemRow?.item_name ?? existing.bonus_item_name ?? ''),
       Array.isArray(body.slabs) ? JSON.stringify(body.slabs) : String(existing.slabs_json || '[]'),
+      JSON.stringify(normalizedGifts),
       String(body.start_date || existing.start_date).slice(0, 10),
       String(body.end_date || existing.end_date).slice(0, 10),
       String(body.status || existing.status || 'Active'),
@@ -1361,7 +1552,7 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
       details: `Updated Trade Offer #${id}`,
     });
 
-    return res.json({ success: true, message: 'Trade Offer updated successfully.' });
+    return res.json({ success: true, gift_items: normalizedGifts, message: 'Trade Offer updated successfully.' });
   } catch (err: unknown) {
     return res.status(500).json({
       success: false,
@@ -1396,6 +1587,816 @@ enhancementsRouter.delete('/offers/:id', authenticateToken, (req, res) => {
     return res.json({ success: true, message: 'Trade offer deleted.' });
   } catch (err: unknown) {
     return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+// ============================================================================
+// PART 4B: GIFT ITEMS MANAGEMENT & SEPARATE GIFT ITEMS LEDGER
+// ============================================================================
+
+export function reverseGiftItemRecordFromStock(recordId: number): void {
+  const db = getDatabase();
+  const existing = db
+    .prepare('SELECT * FROM gift_item_records WHERE id = ?')
+    .get(recordId) as Record<string, any> | undefined;
+  if (!existing) return;
+
+  const invBatchId = Number(existing.inventory_batch_id || 0);
+  if (invBatchId > 0) {
+    const batch = db
+      .prepare('SELECT * FROM inventory WHERE id = ?')
+      .get(invBatchId) as Record<string, any> | undefined;
+    if (batch) {
+      const upp = Math.max(1, Number(batch.units_per_pack || existing.units_per_pack || 1));
+      const parsed = parsePacking(String(batch.packing || existing.gift_packing || '1x1'));
+      const txType = String(existing.transaction_type || 'RECEIVED').toUpperCase();
+      const deltaPacks =
+        txType === 'ISSUED'
+          ? round2(Number(existing.issued_quantity || 0))
+          : -round2(Number(existing.received_quantity || 0));
+      const deltaUnits = round2(deltaPacks * upp);
+
+      const nextTotalUnits = Math.max(0, round2(Number(batch.total_stock_units || 0) + deltaUnits));
+      const nextPackQty = round2(nextTotalUnits / upp);
+      const nextStripQty = round2(nextPackQty * parsed.stripsPerBox);
+      const nextLooseQty = round2(nextTotalUnits % upp);
+      const nextBonusQty = Math.max(
+        0,
+        round2(
+          Number(batch.bonus_qty || 0) + (txType === 'RECEIVED' ? -Number(existing.received_quantity || 0) : 0)
+        )
+      );
+      const nextSoldQty = Math.max(
+        0,
+        round2(
+          Number(batch.sold_qty || 0) + (txType === 'ISSUED' ? -Number(existing.issued_quantity || 0) : 0)
+        )
+      );
+
+      db.prepare(`
+        UPDATE inventory
+        SET bonus_qty = ?,
+            sold_qty = ?,
+            current_pack_qty = ?,
+            current_strip_qty = ?,
+            current_loose_qty = ?,
+            total_stock_units = ?,
+            status = ?,
+            batch_status = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(
+        nextBonusQty,
+        nextSoldQty,
+        nextPackQty,
+        nextStripQty,
+        nextLooseQty,
+        nextTotalUnits,
+        nextPackQty <= 0 ? 'out_of_stock' : 'in_stock',
+        nextPackQty <= 0 ? 'Out of Stock' : 'Active',
+        invBatchId
+      );
+    }
+  }
+
+  db.prepare(
+    "DELETE FROM batch_stock_movements WHERE reference_type IN ('GIFT_ITEM_RECEIPT', 'GIFT_ITEM_ISSUED') AND reference_id = ?"
+  ).run(recordId);
+}
+
+export function applyGiftItemRecordToStock(
+  body: Record<string, any>,
+  existingRecordId?: number,
+  performedBy: string = 'Super Admin'
+): Record<string, any> {
+  const db = getDatabase();
+
+  const clientTxId = body.client_tx_id ? String(body.client_tx_id).trim() : null;
+  if (clientTxId && !existingRecordId) {
+    const existingByTx = db
+      .prepare('SELECT * FROM gift_item_records WHERE client_tx_id = ?')
+      .get(clientTxId) as Record<string, any> | undefined;
+    if (existingByTx) {
+      return { ...existingByTx, idempotent: true };
+    }
+  }
+
+  if (existingRecordId) {
+    reverseGiftItemRecordFromStock(existingRecordId);
+  }
+
+  const giftItemId = Number(body.gift_item_id || body.item_id || 0);
+  if (!giftItemId) {
+    throw new Error('Gift Item selection from Item Master is required.');
+  }
+
+  const giftItemRow = db
+    .prepare('SELECT * FROM items WHERE id = ?')
+    .get(giftItemId) as Record<string, any> | undefined;
+  if (!giftItemRow) {
+    throw new Error('Selected Gift Item does not exist in Item Master.');
+  }
+
+  const txType: 'RECEIVED' | 'ISSUED' =
+    String(body.transaction_type || 'RECEIVED').toUpperCase() === 'ISSUED' ? 'ISSUED' : 'RECEIVED';
+
+  const rawQty = round2(
+    Number(
+      txType === 'ISSUED'
+        ? body.issued_quantity ?? body.gift_quantity ?? body.quantity ?? 0
+        : body.received_quantity ?? body.gift_quantity ?? body.quantity ?? 0
+    )
+  );
+  if (rawQty <= 0) {
+    throw new Error('Gift Quantity must be greater than 0.');
+  }
+
+  const mainItemId = body.main_item_id ? Number(body.main_item_id) : null;
+  const mainItemRow = mainItemId
+    ? (db.prepare('SELECT id, item_code, item_name, company_name FROM items WHERE id = ?').get(mainItemId) as
+        | Record<string, any>
+        | undefined)
+    : undefined;
+
+  const supplierId = body.supplier_account_id ? Number(body.supplier_account_id) : null;
+  const supplierRow = supplierId
+    ? (db.prepare('SELECT id, account_name FROM accounts WHERE id = ?').get(supplierId) as
+        | { id: number; account_name: string }
+        | undefined)
+    : undefined;
+
+  const offerId = body.offer_id ? Number(body.offer_id) : null;
+  const offerRow = offerId
+    ? (db.prepare('SELECT id, offer_code, offer_name, deal_conditions FROM trade_offers WHERE id = ?').get(offerId) as
+        | Record<string, any>
+        | undefined)
+    : undefined;
+
+  const txDate = String(body.transaction_date || body.date || getTodayDateString()).slice(0, 10);
+  const purchaseId = body.purchase_id ? Number(body.purchase_id) : null;
+  const purchaseInvoiceNumber = String(body.purchase_invoice_number || body.bill_number || '').trim();
+  const saleId = body.sale_id ? Number(body.sale_id) : null;
+  const saleInvoiceNumber = String(body.sale_invoice_number || '').trim();
+  const supplierName = String(body.supplier_name || supplierRow?.account_name || '').trim();
+  const companyName = String(
+    body.company_name || mainItemRow?.company_name || giftItemRow.company_name || ''
+  ).trim();
+  const dealDetails = String(
+    body.deal_details ||
+      (offerRow ? `${offerRow.offer_name} (${offerRow.offer_code})` : '') ||
+      body.deal_conditions ||
+      'Promotional Gift Scheme'
+  ).trim();
+
+  const giftUnitCost = round2(Math.max(0, Number(body.gift_unit_cost ?? body.cost_price ?? 0)));
+  const totalGiftCost = round2(rawQty * giftUnitCost);
+  const parsedPack = parsePacking(String(body.gift_packing || giftItemRow.packing || '1x1'));
+  const unitsPerPack = Math.max(1, parsedPack.unitsPerPack);
+  const totalUnits = round2(rawQty * unitsPerPack);
+
+  const countRow = db.prepare('SELECT COUNT(*) as cnt FROM gift_item_records').get() as { cnt: number };
+  const recordCode =
+    String(body.record_code || '').trim() ||
+    `GFT-${new Date().getFullYear()}-${String((countRow?.cnt || 0) + 1).padStart(4, '0')}`;
+
+  const batchNo =
+    String(body.batch_number || '').trim() ||
+    `GIFT-${purchaseInvoiceNumber || recordCode}-${giftItemRow.item_code}`;
+  const expiryDate = String(body.expiry_date || '2028-12-31').slice(0, 10);
+
+  let targetBatchId: number | null = null;
+
+  if (txType === 'RECEIVED') {
+    const existingGiftBatch = db
+      .prepare(
+        'SELECT * FROM inventory WHERE item_id = ? AND COALESCE(variant_key, 0) = 0 AND batch_number = ?'
+      )
+      .get(giftItemId, batchNo) as Record<string, any> | undefined;
+
+    if (existingGiftBatch) {
+      const nextBonusQty = round2(Number(existingGiftBatch.bonus_qty || 0) + rawQty);
+      const nextTotalUnits = round2(Number(existingGiftBatch.total_stock_units || 0) + totalUnits);
+      const nextPackQty = round2(nextTotalUnits / unitsPerPack);
+      const nextStripQty = round2(nextPackQty * parsedPack.stripsPerBox);
+      const nextLooseQty = round2(nextTotalUnits % unitsPerPack);
+
+      db.prepare(`
+        UPDATE inventory
+        SET is_gift_stock = 1,
+            gift_source_purchase_id = COALESCE(?, gift_source_purchase_id),
+            cost_price = ?,
+            pack_cost = ?,
+            bonus_qty = ?,
+            current_pack_qty = ?,
+            current_strip_qty = ?,
+            current_loose_qty = ?,
+            total_stock_units = ?,
+            last_purchase_id = COALESCE(?, last_purchase_id),
+            last_supplier_id = COALESCE(?, last_supplier_id),
+            purchase_date = COALESCE(NULLIF(purchase_date, ''), ?),
+            purchase_invoice_number = COALESCE(NULLIF(?, ''), purchase_invoice_number),
+            supplier_name = COALESCE(NULLIF(?, ''), supplier_name),
+            status = 'in_stock',
+            batch_status = 'Active',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(
+        purchaseId,
+        round2(giftUnitCost / unitsPerPack),
+        giftUnitCost,
+        nextBonusQty,
+        nextPackQty,
+        nextStripQty,
+        nextLooseQty,
+        nextTotalUnits,
+        purchaseId,
+        supplierId,
+        txDate,
+        purchaseInvoiceNumber,
+        supplierName || companyName,
+        existingGiftBatch.id
+      );
+      targetBatchId = Number(existingGiftBatch.id);
+    } else {
+      const retailPrice = round2(Number(giftItemRow.retail_price || 0));
+      const tradePrice = round2(Number(giftItemRow.trade_price || retailPrice));
+      const wholesalePrice = round2(Number(giftItemRow.wholesale_price || giftUnitCost));
+      const nextPackQty = rawQty;
+      const nextStripQty = round2(nextPackQty * parsedPack.stripsPerBox);
+
+      const invIns = db
+        .prepare(`
+          INSERT INTO inventory (
+            item_id, variant_id, variant_key, batch_number, manufacturing_date, expiry_date,
+            packing, strips_per_box, units_per_strip, units_per_pack,
+            cost_price, trade_price, wholesale_price, retail_price,
+            pack_cost, pack_retail,
+            purchased_qty, bonus_qty, returned_qty, sold_qty,
+            current_pack_qty, current_strip_qty, current_loose_qty, total_stock_units,
+            rack_shelf, last_purchase_id, last_supplier_id,
+            purchase_date, purchase_invoice_number, supplier_name,
+            status, batch_status, is_gift_stock, gift_source_purchase_id
+          ) VALUES (?, NULL, 0, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'in_stock', 'Active', 1, ?)
+        `)
+        .run(
+          giftItemId,
+          batchNo,
+          expiryDate,
+          giftItemRow.packing || '1x1',
+          parsedPack.stripsPerBox,
+          parsedPack.unitsPerStrip,
+          unitsPerPack,
+          round2(giftUnitCost / unitsPerPack),
+          tradePrice,
+          wholesalePrice,
+          retailPrice,
+          giftUnitCost,
+          retailPrice,
+          rawQty,
+          nextPackQty,
+          nextStripQty,
+          totalUnits,
+          giftItemRow.rack_number || null,
+          purchaseId,
+          supplierId,
+          txDate,
+          purchaseInvoiceNumber || recordCode,
+          supplierName || companyName,
+          purchaseId
+        );
+      targetBatchId = Number(invIns.lastInsertRowid);
+    }
+  } else {
+    // ISSUED: deduct from free-of-cost gift stock batch first
+    const candidateBatch = body.inventory_batch_id
+      ? (db.prepare('SELECT * FROM inventory WHERE id = ?').get(Number(body.inventory_batch_id)) as
+          | Record<string, any>
+          | undefined)
+      : (db
+          .prepare(`
+            SELECT * FROM inventory
+            WHERE item_id = ?
+              AND total_stock_units >= ?
+            ORDER BY CASE WHEN COALESCE(is_gift_stock, 0) = 1 THEN 0 ELSE 1 END, expiry_date ASC, id ASC
+            LIMIT 1
+          `)
+          .get(giftItemId, totalUnits) as Record<string, any> | undefined);
+
+    if (!candidateBatch) {
+      throw new Error(
+        `Insufficient gift stock for "${giftItemRow.item_name}". Requested issue quantity: ${rawQty} pack(s).`
+      );
+    }
+
+    const upp = Math.max(1, Number(candidateBatch.units_per_pack || unitsPerPack));
+    const nextTotalUnits = Math.max(0, round2(Number(candidateBatch.total_stock_units || 0) - round2(rawQty * upp)));
+    const nextPackQty = round2(nextTotalUnits / upp);
+    const nextStripQty = round2(nextPackQty * parsedPack.stripsPerBox);
+    const nextLooseQty = round2(nextTotalUnits % upp);
+    const nextSoldQty = round2(Number(candidateBatch.sold_qty || 0) + rawQty);
+
+    db.prepare(`
+      UPDATE inventory
+      SET sold_qty = ?,
+          current_pack_qty = ?,
+          current_strip_qty = ?,
+          current_loose_qty = ?,
+          total_stock_units = ?,
+          status = ?,
+          batch_status = ?,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(
+      nextSoldQty,
+      nextPackQty,
+      nextStripQty,
+      nextLooseQty,
+      nextTotalUnits,
+      nextPackQty <= 0 ? 'out_of_stock' : 'in_stock',
+      nextPackQty <= 0 ? 'Out of Stock' : 'Active',
+      candidateBatch.id
+    );
+    targetBatchId = Number(candidateBatch.id);
+  }
+
+  let finalRecordId = existingRecordId || 0;
+  if (existingRecordId) {
+    db.prepare(`
+      UPDATE gift_item_records
+      SET transaction_type = ?,
+          transaction_date = ?,
+          purchase_id = ?,
+          purchase_invoice_number = ?,
+          sale_id = ?,
+          sale_invoice_number = ?,
+          supplier_account_id = ?,
+          supplier_name = ?,
+          company_name = ?,
+          offer_id = ?,
+          offer_code = ?,
+          deal_details = ?,
+          main_item_id = ?,
+          main_item_code = ?,
+          main_item_name = ?,
+          main_purchased_qty = ?,
+          gift_item_id = ?,
+          gift_item_code = ?,
+          gift_item_name = ?,
+          gift_packing = ?,
+          units_per_pack = ?,
+          received_quantity = ?,
+          issued_quantity = ?,
+          gift_unit_cost = ?,
+          total_gift_cost = ?,
+          batch_number = ?,
+          expiry_date = ?,
+          inventory_batch_id = ?,
+          remarks = ?,
+          updated_at = datetime('now')
+      WHERE id = ?
+    `).run(
+      txType,
+      txDate,
+      purchaseId,
+      purchaseInvoiceNumber,
+      saleId,
+      saleInvoiceNumber,
+      supplierId,
+      supplierName,
+      companyName,
+      offerId,
+      String(offerRow?.offer_code || body.offer_code || ''),
+      dealDetails,
+      mainItemId,
+      String(mainItemRow?.item_code || body.main_item_code || ''),
+      String(mainItemRow?.item_name || body.main_item_name || ''),
+      round2(Number(body.main_purchased_qty || 0)),
+      giftItemId,
+      String(giftItemRow.item_code || ''),
+      String(giftItemRow.item_name || ''),
+      String(giftItemRow.packing || '1x1'),
+      unitsPerPack,
+      txType === 'RECEIVED' ? rawQty : 0,
+      txType === 'ISSUED' ? rawQty : 0,
+      giftUnitCost,
+      totalGiftCost,
+      batchNo,
+      expiryDate,
+      targetBatchId,
+      String(body.remarks || ''),
+      existingRecordId
+    );
+  } else {
+    const ins = db
+      .prepare(`
+        INSERT INTO gift_item_records (
+          client_tx_id, record_code, transaction_type, transaction_date,
+          purchase_id, purchase_invoice_number, sale_id, sale_invoice_number,
+          supplier_account_id, supplier_name, company_name,
+          offer_id, offer_code, deal_details,
+          main_item_id, main_item_code, main_item_name, main_purchased_qty,
+          gift_item_id, gift_item_code, gift_item_name, gift_packing, units_per_pack,
+          received_quantity, issued_quantity, gift_unit_cost, total_gift_cost,
+          batch_number, expiry_date, inventory_batch_id, remarks, status, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', ?)
+      `)
+      .run(
+        clientTxId,
+        recordCode,
+        txType,
+        txDate,
+        purchaseId,
+        purchaseInvoiceNumber,
+        saleId,
+        saleInvoiceNumber,
+        supplierId,
+        supplierName,
+        companyName,
+        offerId,
+        String(offerRow?.offer_code || body.offer_code || ''),
+        dealDetails,
+        mainItemId,
+        String(mainItemRow?.item_code || body.main_item_code || ''),
+        String(mainItemRow?.item_name || body.main_item_name || ''),
+        round2(Number(body.main_purchased_qty || 0)),
+        giftItemId,
+        String(giftItemRow.item_code || ''),
+        String(giftItemRow.item_name || ''),
+        String(giftItemRow.packing || '1x1'),
+        unitsPerPack,
+        txType === 'RECEIVED' ? rawQty : 0,
+        txType === 'ISSUED' ? rawQty : 0,
+        giftUnitCost,
+        totalGiftCost,
+        batchNo,
+        expiryDate,
+        targetBatchId,
+        String(body.remarks || ''),
+        performedBy
+      );
+    finalRecordId = Number(ins.lastInsertRowid);
+  }
+
+  if (targetBatchId) {
+    db.prepare('UPDATE inventory SET gift_record_id = ? WHERE id = ?').run(finalRecordId, targetBatchId);
+    const updatedBatch = db
+      .prepare('SELECT current_pack_qty, batch_number, expiry_date FROM inventory WHERE id = ?')
+      .get(targetBatchId) as { current_pack_qty: number; batch_number: string; expiry_date: string } | undefined;
+
+    recordBatchStockMovement({
+      movementDate: txDate,
+      itemId: giftItemId,
+      itemCode: String(giftItemRow.item_code || ''),
+      itemName: String(giftItemRow.item_name || ''),
+      companyName,
+      inventoryId: targetBatchId,
+      batchNumber: String(updatedBatch?.batch_number || batchNo),
+      expiryDate: String(updatedBatch?.expiry_date || expiryDate),
+      purchaseDate: txDate,
+      movementType: txType === 'RECEIVED' ? 'PURCHASE_IN' : 'BONUS_OUT',
+      referenceType: txType === 'RECEIVED' ? 'GIFT_ITEM_RECEIPT' : 'GIFT_ITEM_ISSUED',
+      referenceId: finalRecordId,
+      referenceNumber: purchaseInvoiceNumber || saleInvoiceNumber || recordCode,
+      partyAccountId: supplierId,
+      partyName: supplierName || companyName,
+      quantityPacks: rawQty,
+      bonusPacks: rawQty,
+      totalUnits,
+      purchaseRate: giftUnitCost,
+      tradePrice: Number(giftItemRow.trade_price || 0),
+      balanceAfterPacks: Number(updatedBatch?.current_pack_qty || 0),
+      remarks: `${txType === 'RECEIVED' ? 'Free Gift Item Received' : 'Free Gift Item Issued'}: ${dealDetails}`,
+      performedBy,
+    });
+  }
+
+  return db.prepare('SELECT * FROM gift_item_records WHERE id = ?').get(finalRecordId) as Record<string, any>;
+}
+
+export function reversePurchaseInvoiceGiftItems(purchaseId: number): void {
+  const db = getDatabase();
+  const existingRecords = db
+    .prepare('SELECT id FROM gift_item_records WHERE purchase_id = ?')
+    .all(purchaseId) as Array<{ id: number }>;
+  for (const rec of existingRecords) {
+    reverseGiftItemRecordFromStock(rec.id);
+    db.prepare('DELETE FROM gift_item_records WHERE id = ?').run(rec.id);
+  }
+}
+
+export function syncPurchaseInvoiceGiftItems(
+  purchaseId: number,
+  payload: Record<string, any>,
+  performedBy: string = 'Super Admin'
+): void {
+  const db = getDatabase();
+  // Always clean any prior gift item records for this purchaseId first to prevent duplicates on edit/repost
+  reversePurchaseInvoiceGiftItems(purchaseId);
+
+  const purchaseRow = db
+    .prepare(`
+      SELECT p.*, COALESCE(a.account_name, '') as supplier_name
+      FROM purchases p
+      LEFT JOIN accounts a ON a.id = p.supplier_account_id
+      WHERE p.id = ?
+    `)
+    .get(purchaseId) as Record<string, any> | undefined;
+  if (!purchaseRow || String(purchaseRow.status).toLowerCase() !== 'completed') return;
+
+  const explicitGifts = Array.isArray(payload.gift_items) ? payload.gift_items : [];
+  for (let idx = 0; idx < explicitGifts.length; idx++) {
+    const g = explicitGifts[idx];
+    const gid = Number(g.gift_item_id || g.item_id || 0);
+    const gqty = round2(Number(g.gift_quantity ?? g.received_quantity ?? g.quantity ?? 0));
+    if (gid <= 0 || gqty <= 0) continue;
+
+    applyGiftItemRecordToStock(
+      {
+        client_tx_id: `PUR-GIFT-${purchaseId}-${idx + 1}-${gid}`,
+        transaction_type: 'RECEIVED',
+        transaction_date: purchaseRow.bill_date,
+        purchase_id: purchaseId,
+        purchase_invoice_number: purchaseRow.bill_number,
+        supplier_account_id: purchaseRow.supplier_account_id,
+        supplier_name: purchaseRow.supplier_name,
+        company_name: g.company_name || '',
+        offer_id: g.offer_id || null,
+        deal_details: g.deal_details || `Purchase Invoice ${purchaseRow.bill_number} Gift Deal`,
+        main_item_id: g.main_item_id || null,
+        main_purchased_qty: g.main_purchased_qty || 0,
+        gift_item_id: gid,
+        received_quantity: gqty,
+        gift_unit_cost: Number(g.gift_unit_cost ?? 0),
+        batch_number: g.batch_number || `GIFT-${purchaseRow.bill_number}-${idx + 1}`,
+        expiry_date: g.expiry_date || '2028-12-31',
+        remarks: g.remarks || `Received with Purchase Invoice ${purchaseRow.bill_number}`,
+      },
+      undefined,
+      performedBy
+    );
+  }
+}
+
+enhancementsRouter.get('/gift-items', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const {
+      supplier_id,
+      company,
+      gift_item_id,
+      transaction_type,
+      from_date,
+      to_date,
+      search,
+    } = req.query;
+
+    const conds: string[] = [];
+    const params: unknown[] = [];
+
+    if (supplier_id && String(supplier_id) !== 'ALL' && String(supplier_id) !== 'all') {
+      conds.push('g.supplier_account_id = ?');
+      params.push(Number(supplier_id));
+    }
+    if (company && String(company) !== 'ALL' && String(company) !== 'all') {
+      conds.push('UPPER(TRIM(g.company_name)) = UPPER(TRIM(?))');
+      params.push(String(company));
+    }
+    if (gift_item_id && String(gift_item_id) !== 'ALL' && String(gift_item_id) !== 'all') {
+      conds.push('g.gift_item_id = ?');
+      params.push(Number(gift_item_id));
+    }
+    if (transaction_type && String(transaction_type) !== 'ALL' && String(transaction_type) !== 'all') {
+      conds.push('UPPER(TRIM(g.transaction_type)) = UPPER(TRIM(?))');
+      params.push(String(transaction_type));
+    }
+    if (from_date) {
+      conds.push('DATE(g.transaction_date) >= DATE(?)');
+      params.push(String(from_date));
+    }
+    if (to_date) {
+      conds.push('DATE(g.transaction_date) <= DATE(?)');
+      params.push(String(to_date));
+    }
+    if (search && String(search).trim()) {
+      const term = `%${String(search).trim()}%`;
+      conds.push(
+        '(g.gift_item_name LIKE ? OR g.gift_item_code LIKE ? OR g.main_item_name LIKE ? OR g.supplier_name LIKE ? OR g.company_name LIKE ? OR g.purchase_invoice_number LIKE ? OR g.deal_details LIKE ?)'
+      );
+      params.push(term, term, term, term, term, term, term);
+    }
+
+    const whereSql = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+    const records = db
+      .prepare(`
+        SELECT g.*
+        FROM gift_item_records g
+        ${whereSql}
+        ORDER BY DATE(g.transaction_date) DESC, g.id DESC
+      `)
+      .all(...params) as Array<Record<string, any>>;
+
+    // Compute separate Gift Items Ledger (item-wise received, issued, available free-of-cost gift balance vs normal purchased stock)
+    const ledgerRows = db
+      .prepare(`
+        SELECT
+          i.id as gift_item_id,
+          i.item_code as gift_item_code,
+          i.item_name as gift_item_name,
+          i.company_name,
+          i.category,
+          i.packing,
+          COALESCE((
+            SELECT SUM(gr.received_quantity)
+            FROM gift_item_records gr
+            WHERE gr.gift_item_id = i.id AND gr.transaction_type = 'RECEIVED'
+          ), 0) as total_received_gift_qty,
+          COALESCE((
+            SELECT SUM(gr.issued_quantity)
+            FROM gift_item_records gr
+            WHERE gr.gift_item_id = i.id AND gr.transaction_type = 'ISSUED'
+          ), 0) as manual_issued_gift_qty,
+          COALESCE((
+            SELECT SUM(inv.sold_qty)
+            FROM inventory inv
+            WHERE inv.item_id = i.id AND COALESCE(inv.is_gift_stock, 0) = 1
+          ), 0) as batch_issued_gift_qty,
+          COALESCE((
+            SELECT SUM(inv.current_pack_qty)
+            FROM inventory inv
+            WHERE inv.item_id = i.id AND COALESCE(inv.is_gift_stock, 0) = 1
+          ), 0) as available_gift_stock,
+          COALESCE((
+            SELECT SUM(inv.current_pack_qty)
+            FROM inventory inv
+            WHERE inv.item_id = i.id AND COALESCE(inv.is_gift_stock, 0) = 0
+          ), 0) as normal_purchased_stock,
+          COALESCE((
+            SELECT SUM(gr.total_gift_cost)
+            FROM gift_item_records gr
+            WHERE gr.gift_item_id = i.id AND gr.transaction_type = 'RECEIVED'
+          ), 0) as total_gift_cost_value,
+          (
+            SELECT MAX(gr.transaction_date)
+            FROM gift_item_records gr
+            WHERE gr.gift_item_id = i.id
+          ) as last_transaction_date,
+          (
+            SELECT GROUP_CONCAT(DISTINCT CASE WHEN gr.supplier_name != '' THEN gr.supplier_name ELSE gr.company_name END)
+            FROM gift_item_records gr
+            WHERE gr.gift_item_id = i.id
+          ) as suppliers_list
+        FROM items i
+        WHERE EXISTS (
+          SELECT 1 FROM gift_item_records gr WHERE gr.gift_item_id = i.id
+        ) OR EXISTS (
+          SELECT 1 FROM inventory inv WHERE inv.item_id = i.id AND COALESCE(inv.is_gift_stock, 0) = 1
+        )
+        ORDER BY i.item_name ASC
+      `)
+      .all() as Array<Record<string, any>>;
+
+    const ledger = ledgerRows.map((row) => {
+      const receivedQty = round2(row.total_received_gift_qty);
+      const availGiftStock = round2(row.available_gift_stock);
+      // Issued quantity includes explicit ISSUED gift records + any sales deducted from gift stock batches
+      const calculatedIssued = Math.max(
+        round2(row.manual_issued_gift_qty),
+        round2(Math.max(0, receivedQty - availGiftStock))
+      );
+      const normalStock = round2(row.normal_purchased_stock);
+      return {
+        gift_item_id: Number(row.gift_item_id),
+        gift_item_code: String(row.gift_item_code || ''),
+        gift_item_name: String(row.gift_item_name || ''),
+        company_name: String(row.company_name || ''),
+        category: String(row.category || ''),
+        packing: String(row.packing || '1x1'),
+        received_quantity: receivedQty,
+        issued_quantity: calculatedIssued,
+        available_balance: availGiftStock,
+        normal_purchased_stock: normalStock,
+        total_combined_stock: round2(availGiftStock + normalStock),
+        total_gift_cost_value: round2(row.total_gift_cost_value),
+        last_transaction_date: row.last_transaction_date || null,
+        suppliers_list: String(row.suppliers_list || ''),
+      };
+    });
+
+    const summary = {
+      total_records: records.length,
+      distinct_gift_items: ledger.length,
+      total_received_qty: round2(ledger.reduce((s, r) => s + r.received_quantity, 0)),
+      total_issued_qty: round2(ledger.reduce((s, r) => s + r.issued_quantity, 0)),
+      total_available_gift_stock: round2(ledger.reduce((s, r) => s + r.available_balance, 0)),
+      total_gift_cost_value: round2(ledger.reduce((s, r) => s + r.total_gift_cost_value, 0)),
+    };
+
+    return res.json({
+      success: true,
+      records,
+      ledger,
+      summary,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+enhancementsRouter.post('/gift-items', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const user = getAuthenticatedUser(req);
+    const body = req.body || {};
+
+    // Support either a single gift item or multiple gift_items in one request
+    const itemsList: Array<Record<string, any>> =
+      Array.isArray(body.gift_items) && body.gift_items.length > 0
+        ? body.gift_items.map((g: Record<string, any>, idx: number) => ({
+            ...body,
+            ...g,
+            client_tx_id: body.client_tx_id ? `${body.client_tx_id}-${idx + 1}` : g.client_tx_id,
+          }))
+        : [body];
+
+    const savedRecords: Array<Record<string, any>> = [];
+    const tx = db.transaction(() => {
+      for (const itemPayload of itemsList) {
+        const rec = applyGiftItemRecordToStock(itemPayload, undefined, user.username || 'Super Admin');
+        savedRecords.push(rec);
+      }
+    });
+    tx();
+
+    return res.json({
+      success: true,
+      record: savedRecords[0] || null,
+      records: savedRecords,
+      message: `${savedRecords.length} Gift Item transaction(s) recorded and stock updated automatically.`,
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+enhancementsRouter.put('/gift-items/:id', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const user = getAuthenticatedUser(req);
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT id FROM gift_item_records WHERE id = ?').get(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Gift Item record not found.' });
+    }
+
+    let updated: Record<string, any> | null = null;
+    const tx = db.transaction(() => {
+      updated = applyGiftItemRecordToStock(req.body || {}, id, user.username || 'Super Admin');
+    });
+    tx();
+
+    return res.json({
+      success: true,
+      record: updated,
+      message: 'Gift Item record updated and stock recalculated without duplicate entries.',
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+enhancementsRouter.delete('/gift-items/:id', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT id FROM gift_item_records WHERE id = ?').get(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Gift Item record not found.' });
+    }
+
+    const tx = db.transaction(() => {
+      reverseGiftItemRecordFromStock(id);
+      db.prepare('DELETE FROM gift_item_records WHERE id = ?').run(id);
+    });
+    tx();
+
+    return res.json({
+      success: true,
+      message: 'Gift Item record deleted and stock reversed cleanly.',
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
       success: false,
       error: err instanceof Error ? err.message : String(err),
     });
@@ -3615,3 +4616,1250 @@ enhancementsRouter.get('/protected-audit-logs', authenticateToken, (_req, res) =
     });
   }
 });
+
+// ============================================================================
+// PART 19: SIMPLE LOCAL UDHAR REGISTER (OCCASIONAL LOCAL CREDIT PERSONS)
+// ============================================================================
+
+function getPakistanDateTimeString(input?: string | Date | number | null): string {
+  const p = getPakistanDateParts(input);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return `${p.year}-${pad2(p.month)}-${pad2(p.day)} ${pad2(p.hour)}:${pad2(p.minute)}:${pad2(p.second)}`;
+}
+
+export function ensureLocalUdharTables(db = getDatabase()): { controlAccountId: number; controlAccountCode: string } {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS local_udhar_persons (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_tx_id TEXT UNIQUE,
+      person_name TEXT NOT NULL,
+      mobile_number TEXT NOT NULL DEFAULT '',
+      total_udhar REAL NOT NULL DEFAULT 0,
+      total_received REAL NOT NULL DEFAULT 0,
+      current_balance REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Active',
+      created_by TEXT NOT NULL DEFAULT 'Super Admin',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_local_udhar_persons_name ON local_udhar_persons(person_name);
+    CREATE INDEX IF NOT EXISTS idx_local_udhar_persons_balance ON local_udhar_persons(current_balance);
+
+    CREATE TABLE IF NOT EXISTS local_udhar_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_tx_id TEXT UNIQUE,
+      person_id INTEGER NOT NULL,
+      person_name TEXT NOT NULL DEFAULT '',
+      entry_type TEXT NOT NULL CHECK(entry_type IN ('UDHAR', 'RECEIVE')),
+      entry_date TEXT NOT NULL,
+      entry_datetime TEXT NOT NULL,
+      udhar_amount REAL NOT NULL DEFAULT 0,
+      received_amount REAL NOT NULL DEFAULT 0,
+      payment_mode TEXT NOT NULL DEFAULT '',
+      cash_bank_account_id INTEGER,
+      cash_bank_account_name TEXT NOT NULL DEFAULT '',
+      cash_book_voucher_id INTEGER,
+      cash_book_voucher_number TEXT NOT NULL DEFAULT '',
+      remarks TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT 'Super Admin',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (person_id) REFERENCES local_udhar_persons(id) ON DELETE RESTRICT
+    );
+    CREATE INDEX IF NOT EXISTS idx_local_udhar_tx_person ON local_udhar_transactions(person_id, entry_datetime, id);
+    CREATE INDEX IF NOT EXISTS idx_local_udhar_tx_voucher ON local_udhar_transactions(cash_book_voucher_id);
+  `);
+
+  let controlAcc = db
+    .prepare("SELECT id, account_code FROM accounts WHERE account_code = '1155' OR account_name = 'Local Udhar Register' LIMIT 1")
+    .get() as { id: number; account_code: string } | undefined;
+
+  if (!controlAcc) {
+    db.prepare(`
+      INSERT OR IGNORE INTO accounts (
+        account_code, account_name, account_group, account_type, financial_category,
+        opening_balance, opening_balance_type, current_balance, current_balance_type,
+        is_system_account, status, notes
+      ) VALUES (
+        '1155', 'Local Udhar Register', 'Current Asset', 'Asset', 'Asset',
+        0.0, 'Debit', 0.0, 'Debit',
+        1, 'Active', 'System control account for Local Udhar Register Cashbook receipts (separate from formal Customer Master accounts)'
+      )
+    `).run();
+    controlAcc = db
+      .prepare("SELECT id, account_code FROM accounts WHERE account_code = '1155' OR account_name = 'Local Udhar Register' LIMIT 1")
+      .get() as { id: number; account_code: string } | undefined;
+  }
+
+  return {
+    controlAccountId: Number(controlAcc?.id || 1),
+    controlAccountCode: String(controlAcc?.account_code || '1155'),
+  };
+}
+
+export function recalculateLocalUdharPersonBalance(db: ReturnType<typeof getDatabase>, personId: number): {
+  total_udhar: number;
+  total_received: number;
+  current_balance: number;
+} {
+  const sums = db
+    .prepare(`
+      SELECT
+        COALESCE(SUM(udhar_amount), 0) AS total_udhar,
+        COALESCE(SUM(received_amount), 0) AS total_received
+      FROM local_udhar_transactions
+      WHERE person_id = ?
+    `)
+    .get(personId) as { total_udhar: number; total_received: number } | undefined;
+
+  const totalUdhar = round2(Number(sums?.total_udhar || 0));
+  const totalReceived = round2(Number(sums?.total_received || 0));
+  const currentBalance = round2(totalUdhar - totalReceived);
+
+  db.prepare(`
+    UPDATE local_udhar_persons
+    SET total_udhar = ?,
+        total_received = ?,
+        current_balance = ?,
+        updated_at = datetime('now')
+    WHERE id = ?
+  `).run(totalUdhar, totalReceived, currentBalance, personId);
+
+  return {
+    total_udhar: totalUdhar,
+    total_received: totalReceived,
+    current_balance: currentBalance,
+  };
+}
+
+export function getLocalUdharReceivableSummary(db = getDatabase()): {
+  monthlyCustomerReceivable: number;
+  formalCustomerCount: number;
+  localUdharReceivable: number;
+  localUdharPersonsCount: number;
+  localUdharActiveCount: number;
+  grandTotalReceivable: number;
+} {
+  ensureLocalUdharTables(db);
+
+  const formalRow = db
+    .prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN current_balance_type IN ('Debit', 'Dr') THEN current_balance ELSE 0 END), 0) AS total,
+        COUNT(CASE WHEN current_balance_type IN ('Debit', 'Dr') AND current_balance > 0 THEN 1 END) AS cnt
+      FROM accounts
+      WHERE LOWER(status) = 'active'
+        AND COALESCE(is_system_account, 0) = 0
+        AND account_group IN ('Customer', 'Customers', 'Customer & Supplier')
+    `)
+    .get() as { total: number; cnt: number } | undefined;
+
+  const localRow = db
+    .prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN current_balance > 0 THEN current_balance ELSE 0 END), 0) AS total,
+        COUNT(*) AS total_persons,
+        COUNT(CASE WHEN current_balance > 0 THEN 1 END) AS active_persons
+      FROM local_udhar_persons
+      WHERE LOWER(COALESCE(status, 'active')) = 'active'
+    `)
+    .get() as { total: number; total_persons: number; active_persons: number } | undefined;
+
+  const monthlyCustomerReceivable = round2(Number(formalRow?.total || 0));
+  const localUdharReceivable = round2(Number(localRow?.total || 0));
+  const grandTotalReceivable = round2(monthlyCustomerReceivable + localUdharReceivable);
+
+  return {
+    monthlyCustomerReceivable,
+    formalCustomerCount: Number(formalRow?.cnt || 0),
+    localUdharReceivable,
+    localUdharPersonsCount: Number(localRow?.total_persons || 0),
+    localUdharActiveCount: Number(localRow?.active_persons || 0),
+    grandTotalReceivable,
+  };
+}
+
+function resolveLocalUdharPerson(
+  db: ReturnType<typeof getDatabase>,
+  params: {
+    person_id?: number | string | null;
+    person_client_tx_id?: string | null;
+    person_name?: string | null;
+  }
+): Record<string, any> | undefined {
+  const numId = Number(params.person_id || 0);
+  if (numId > 0) {
+    const byId = db.prepare('SELECT * FROM local_udhar_persons WHERE id = ?').get(numId) as Record<string, any> | undefined;
+    if (byId) return byId;
+  }
+  const cleanTx = String(params.person_client_tx_id || '').trim();
+  if (cleanTx) {
+    const byTx = db
+      .prepare('SELECT * FROM local_udhar_persons WHERE client_tx_id = ? LIMIT 1')
+      .get(cleanTx) as Record<string, any> | undefined;
+    if (byTx) return byTx;
+  }
+  const cleanName = String(params.person_name || '').trim();
+  if (cleanName) {
+    const byName = db
+      .prepare('SELECT * FROM local_udhar_persons WHERE LOWER(TRIM(person_name)) = LOWER(TRIM(?)) LIMIT 1')
+      .get(cleanName) as Record<string, any> | undefined;
+    if (byName) return byName;
+  }
+  return undefined;
+}
+
+export function executeAddLocalUdharPerson(
+  db: ReturnType<typeof getDatabase>,
+  payload: {
+    client_tx_id?: string;
+    person_name: string;
+    mobile_number?: string;
+    created_by?: string;
+  }
+): Record<string, any> {
+  ensureLocalUdharTables(db);
+  const cleanName = String(payload.person_name || '').trim();
+  if (!cleanName) {
+    throw new Error('Person Name is required.');
+  }
+  const cleanMobile = String(payload.mobile_number || '').trim();
+  const clientTxId = String(
+    payload.client_tx_id || `LUP-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  ).trim();
+  const createdBy = String(payload.created_by || 'Super Admin').trim() || 'Super Admin';
+
+  const existingByTx = db
+    .prepare('SELECT * FROM local_udhar_persons WHERE client_tx_id = ? LIMIT 1')
+    .get(clientTxId) as Record<string, any> | undefined;
+  if (existingByTx) {
+    return existingByTx;
+  }
+
+  const ins = db
+    .prepare(`
+      INSERT INTO local_udhar_persons (
+        client_tx_id, person_name, mobile_number, total_udhar, total_received, current_balance, status, created_by
+      ) VALUES (?, ?, ?, 0, 0, 0, 'Active', ?)
+    `)
+    .run(clientTxId, cleanName, cleanMobile, createdBy);
+
+  const newId = Number(ins.lastInsertRowid);
+  return db.prepare('SELECT * FROM local_udhar_persons WHERE id = ?').get(newId) as Record<string, any>;
+}
+
+export function executeAddLocalUdharEntry(
+  db: ReturnType<typeof getDatabase>,
+  payload: {
+    client_tx_id?: string;
+    person_id?: number | string;
+    person_client_tx_id?: string;
+    person_name?: string;
+    amount?: number | string;
+    udhar_amount?: number | string;
+    remarks?: string;
+    entry_date?: string;
+    entry_datetime?: string;
+    created_by?: string;
+  }
+): { transaction: Record<string, any>; person: Record<string, any> } {
+  ensureLocalUdharTables(db);
+
+  const clientTxId = String(
+    payload.client_tx_id || `LUT-U-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  ).trim();
+
+  const existingTx = db
+    .prepare('SELECT * FROM local_udhar_transactions WHERE client_tx_id = ? LIMIT 1')
+    .get(clientTxId) as Record<string, any> | undefined;
+  if (existingTx) {
+    const existingPerson = db
+      .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
+      .get(existingTx.person_id) as Record<string, any>;
+    return { transaction: existingTx, person: existingPerson };
+  }
+
+  let person = resolveLocalUdharPerson(db, {
+    person_id: payload.person_id,
+    person_client_tx_id: payload.person_client_tx_id,
+    person_name: payload.person_name,
+  });
+
+  if (!person && payload.person_name) {
+    person = executeAddLocalUdharPerson(db, {
+      client_tx_id: payload.person_client_tx_id || undefined,
+      person_name: String(payload.person_name),
+      created_by: payload.created_by,
+    });
+  }
+
+  if (!person) {
+    throw new Error('Selected person not found in Local Udhar Register.');
+  }
+
+  const udharAmount = round2(Number(payload.amount ?? payload.udhar_amount ?? 0));
+  if (!Number.isFinite(udharAmount) || udharAmount <= 0) {
+    throw new Error('Please enter a valid Udhar amount greater than 0.');
+  }
+
+  const entryDatetime = String(payload.entry_datetime || getPakistanDateTimeString()).trim();
+  const entryDate = String(payload.entry_date || entryDatetime.slice(0, 10) || getPakistanDateISO()).slice(0, 10);
+  const remarks = String(payload.remarks || '').trim();
+  const createdBy = String(payload.created_by || 'Super Admin').trim() || 'Super Admin';
+
+  const txId = db.transaction(() => {
+    const ins = db
+      .prepare(`
+        INSERT INTO local_udhar_transactions (
+          client_tx_id, person_id, person_name, entry_type, entry_date, entry_datetime,
+          udhar_amount, received_amount, payment_mode, cash_bank_account_id, cash_bank_account_name,
+          cash_book_voucher_id, cash_book_voucher_number, remarks, created_by
+        ) VALUES (?, ?, ?, 'UDHAR', ?, ?, ?, 0, '', NULL, '', NULL, '', ?, ?)
+      `)
+      .run(
+        clientTxId,
+        person!.id,
+        person!.person_name,
+        entryDate,
+        entryDatetime,
+        udharAmount,
+        remarks,
+        createdBy
+      );
+
+    recalculateLocalUdharPersonBalance(db, Number(person!.id));
+    return Number(ins.lastInsertRowid);
+  })();
+
+  const createdTx = db
+    .prepare('SELECT * FROM local_udhar_transactions WHERE id = ?')
+    .get(txId) as Record<string, any>;
+  const updatedPerson = db
+    .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
+    .get(person.id) as Record<string, any>;
+
+  return { transaction: createdTx, person: updatedPerson };
+}
+
+function getNextContinuousCashBookVoucherNumber(db: ReturnType<typeof getDatabase>): {
+  nextSequence: number;
+  nextVoucherNumber: string;
+} {
+  const curMaxVoucher = Number(
+    (db.prepare('SELECT COALESCE(MAX(sequence_number), 0) as m FROM cash_book_vouchers').get() as { m: number })?.m || 0
+  );
+
+  let seqRow = db
+    .prepare("SELECT last_sequence FROM cash_book_sequences WHERE sequence_key = 'voucher_continuous'")
+    .get() as { last_sequence: number } | undefined;
+
+  if (!seqRow) {
+    db.prepare(
+      "INSERT OR IGNORE INTO cash_book_sequences (sequence_key, last_sequence) VALUES ('voucher_continuous', ?)"
+    ).run(curMaxVoucher);
+    seqRow = { last_sequence: curMaxVoucher };
+  }
+
+  const nextSequence = Math.max(curMaxVoucher, Number(seqRow?.last_sequence || 0)) + 1;
+  const nextVoucherNumber = String(nextSequence).padStart(3, '0');
+  return { nextSequence, nextVoucherNumber };
+}
+
+export function executeReceiveLocalUdharPayment(
+  db: ReturnType<typeof getDatabase>,
+  payload: {
+    client_tx_id?: string;
+    person_id?: number | string;
+    person_client_tx_id?: string;
+    person_name?: string;
+    amount?: number | string;
+    received_amount?: number | string;
+    payment_mode?: 'Cash' | 'Bank' | string;
+    cash_bank_account_id?: number | string | null;
+    remarks?: string;
+    entry_date?: string;
+    entry_datetime?: string;
+    created_by?: string;
+  }
+): {
+  transaction: Record<string, any>;
+  person: Record<string, any>;
+  cashBookVoucher: Record<string, any> | undefined;
+} {
+  const { controlAccountId, controlAccountCode } = ensureLocalUdharTables(db);
+
+  const clientTxId = String(
+    payload.client_tx_id || `LUT-R-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  ).trim();
+
+  // 1. Strict Idempotency Check: Never create duplicate Local Udhar transactions or duplicate Cashbook entries
+  const existingTx = db
+    .prepare('SELECT * FROM local_udhar_transactions WHERE client_tx_id = ? LIMIT 1')
+    .get(clientTxId) as Record<string, any> | undefined;
+  if (existingTx) {
+    const existingPerson = db
+      .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
+      .get(existingTx.person_id) as Record<string, any>;
+    const existingVoucher = existingTx.cash_book_voucher_id
+      ? (db
+          .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
+          .get(existingTx.cash_book_voucher_id) as Record<string, any> | undefined)
+      : undefined;
+    return {
+      transaction: existingTx,
+      person: existingPerson,
+      cashBookVoucher: existingVoucher,
+    };
+  }
+
+  let person = resolveLocalUdharPerson(db, {
+    person_id: payload.person_id,
+    person_client_tx_id: payload.person_client_tx_id,
+    person_name: payload.person_name,
+  });
+
+  if (!person && payload.person_name) {
+    person = executeAddLocalUdharPerson(db, {
+      client_tx_id: payload.person_client_tx_id || undefined,
+      person_name: String(payload.person_name),
+      created_by: payload.created_by,
+    });
+  }
+
+  if (!person) {
+    throw new Error('Selected person not found in Local Udhar Register.');
+  }
+
+  const receivedAmount = round2(Number(payload.amount ?? payload.received_amount ?? 0));
+  if (!Number.isFinite(receivedAmount) || receivedAmount <= 0) {
+    throw new Error('Please enter a valid received amount greater than 0.');
+  }
+
+  const rawMode = String(payload.payment_mode || 'Cash').trim();
+  const isBankMode = rawMode.toLowerCase() === 'bank';
+  const paymentModeLabel = isBankMode ? 'Bank' : 'Cash';
+
+  // Resolve Cash or Bank account from formal Chart of Accounts
+  let cbAcc: Record<string, any> | undefined;
+  const requestedCbId = Number(payload.cash_bank_account_id || 0);
+  if (requestedCbId > 0) {
+    cbAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(requestedCbId) as Record<string, any> | undefined;
+  }
+  if (!cbAcc) {
+    if (isBankMode) {
+      cbAcc = db
+        .prepare(
+          "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_group IN ('Bank', 'Bank Accounts') OR account_code = '1020') ORDER BY CASE WHEN account_code = '1020' THEN 0 ELSE 1 END, id ASC LIMIT 1"
+        )
+        .get() as Record<string, any> | undefined;
+    }
+    if (!cbAcc) {
+      cbAcc = db
+        .prepare(
+          "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_code = '1010' OR account_group = 'Cash in Hand' OR LOWER(account_name) LIKE '%cash%') ORDER BY CASE WHEN account_code = '1010' THEN 0 ELSE 1 END, id ASC LIMIT 1"
+        )
+        .get() as Record<string, any> | undefined;
+    }
+  }
+  if (!cbAcc) {
+    throw new Error('No active Cash or Bank account found in Chart of Accounts.');
+  }
+
+  const entryDatetime = String(payload.entry_datetime || getPakistanDateTimeString()).trim();
+  const entryDate = String(payload.entry_date || entryDatetime.slice(0, 10) || getPakistanDateISO()).slice(0, 10);
+  const remarks = String(payload.remarks || '').trim();
+  const createdBy = String(payload.created_by || 'Super Admin').trim() || 'Super Admin';
+  const narration = remarks
+    ? `Local Udhar Receipt from ${person.person_name} (${paymentModeLabel}) - ${remarks}`
+    : `Local Udhar Receipt from ${person.person_name} (${paymentModeLabel})`;
+  const headDisplayName = `${person.person_name} (Local Udhar)`;
+
+  const result = db.transaction(() => {
+    // Check if a Cashbook voucher with this client_tx_id already exists (e.g. from prior sync retry)
+    let existingCb: Record<string, any> | undefined;
+    try {
+      existingCb = db
+        .prepare('SELECT * FROM cash_book_vouchers WHERE client_tx_id = ? OR reference_number = ? LIMIT 1')
+        .get(clientTxId, clientTxId) as Record<string, any> | undefined;
+    } catch {
+      existingCb = db
+        .prepare('SELECT * FROM cash_book_vouchers WHERE reference_number = ? LIMIT 1')
+        .get(clientTxId) as Record<string, any> | undefined;
+    }
+
+    let cbVoucherId = Number(existingCb?.id || 0);
+    let cbVoucherNumber = String(existingCb?.voucher_number || '');
+
+    if (!existingCb) {
+      const { nextSequence, nextVoucherNumber } = getNextContinuousCashBookVoucherNumber(db);
+      cbVoucherNumber = nextVoucherNumber;
+
+      // 1. Post Double-Entry Journal Entry (Debit Cash/Bank, Credit Local Udhar Register Control Account)
+      const jeNumber = `JE-CB-${nextVoucherNumber}`;
+      const jeRes = db
+        .prepare(`
+          INSERT INTO journal_entries (
+            entry_number, entry_date, reference_type, reference_id, description,
+            total_debit, total_credit, is_balanced, status
+          ) VALUES (?, ?, 'VOUCHER', 0, ?, ?, ?, 1, 'posted')
+        `)
+        .run(jeNumber, entryDate, narration, receivedAmount, receivedAmount);
+
+      const jeId = Number(jeRes.lastInsertRowid);
+
+      // Debit Cash / Bank Account
+      db.prepare(`
+        INSERT INTO journal_entry_lines (
+          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+        ) VALUES (?, ?, 'general', ?, 0.0, ?)
+      `).run(jeId, cbAcc!.id, receivedAmount, narration);
+
+      // Credit Local Udhar Control Account
+      db.prepare(`
+        INSERT INTO journal_entry_lines (
+          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+        ) VALUES (?, ?, 'general', 0.0, ?, ?)
+      `).run(jeId, controlAccountId, receivedAmount, narration);
+
+      // 2. Insert linked Receipt voucher into cash_book_vouchers
+      const cbInsert = db
+        .prepare(`
+          INSERT INTO cash_book_vouchers (
+            voucher_number, sequence_number, voucher_date, transaction_type, category,
+            head_account_id, head_account_code, head_account_name,
+            cash_bank_account_id, cash_bank_account_code, cash_bank_account_name,
+            receipt_amount, payment_amount, net_amount,
+            narration, reference_number, journal_entry_id, status, created_by
+          ) VALUES (?, ?, ?, 'Receipt', 'customer_receipt', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'posted', ?)
+        `)
+        .run(
+          nextVoucherNumber,
+          nextSequence,
+          entryDate,
+          controlAccountId,
+          controlAccountCode,
+          headDisplayName,
+          cbAcc!.id,
+          cbAcc!.account_code,
+          cbAcc!.account_name,
+          receivedAmount,
+          receivedAmount,
+          narration,
+          `UDHAR-${person!.id}`,
+          jeId,
+          createdBy
+        );
+
+      cbVoucherId = Number(cbInsert.lastInsertRowid);
+
+      try {
+        db.prepare('UPDATE cash_book_vouchers SET client_tx_id = ? WHERE id = ?').run(
+          clientTxId,
+          cbVoucherId
+        );
+      } catch {
+        // ignore if client_tx_id column not on older schema
+      }
+
+      db.prepare('UPDATE journal_entries SET reference_id = ? WHERE id = ?').run(cbVoucherId, jeId);
+      db.prepare(`
+        UPDATE cash_book_sequences
+        SET last_sequence = MAX(last_sequence, ?), updated_at = CURRENT_TIMESTAMP
+        WHERE sequence_key = 'voucher_continuous'
+      `).run(nextSequence);
+
+      recalculateAccountBalance(Number(cbAcc!.id));
+      recalculateAccountBalance(controlAccountId);
+    }
+
+    // 3. Insert linked payment row into local_udhar_transactions
+    const txIns = db
+      .prepare(`
+        INSERT INTO local_udhar_transactions (
+          client_tx_id, person_id, person_name, entry_type, entry_date, entry_datetime,
+          udhar_amount, received_amount, payment_mode, cash_bank_account_id, cash_bank_account_name,
+          cash_book_voucher_id, cash_book_voucher_number, remarks, created_by
+        ) VALUES (?, ?, ?, 'RECEIVE', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        clientTxId,
+        person!.id,
+        person!.person_name,
+        entryDate,
+        entryDatetime,
+        receivedAmount,
+        paymentModeLabel,
+        cbAcc!.id,
+        cbAcc!.account_name,
+        cbVoucherId,
+        cbVoucherNumber,
+        remarks,
+        createdBy
+      );
+
+    // 4. Recalculate person's outstanding balance (never deletes zero-balance persons)
+    recalculateLocalUdharPersonBalance(db, Number(person!.id));
+
+    return {
+      txId: Number(txIns.lastInsertRowid),
+      cbVoucherId,
+    };
+  })();
+
+  const createdTx = db
+    .prepare('SELECT * FROM local_udhar_transactions WHERE id = ?')
+    .get(result.txId) as Record<string, any>;
+  const updatedPerson = db
+    .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
+    .get(person.id) as Record<string, any>;
+  const createdVoucher = db
+    .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
+    .get(result.cbVoucherId) as Record<string, any> | undefined;
+
+  return {
+    transaction: createdTx,
+    person: updatedPerson,
+    cashBookVoucher: createdVoucher,
+  };
+}
+
+/**
+ * GET /api/enhancements/local-udhar
+ * Returns all Local Udhar persons (including zero-balance persons), all transactions,
+ * Cash/Bank accounts for receipt selection, and the 3 integrated Receivable totals.
+ */
+enhancementsRouter.get('/local-udhar', authenticateToken, (_req, res) => {
+  try {
+    const db = getDatabase();
+    ensureLocalUdharTables(db);
+
+    const persons = db
+      .prepare(`
+        SELECT *
+        FROM local_udhar_persons
+        WHERE LOWER(COALESCE(status, 'active')) = 'active'
+        ORDER BY person_name COLLATE NOCASE ASC, id ASC
+      `)
+      .all() as Array<Record<string, any>>;
+
+    const transactions = db
+      .prepare(`
+        SELECT *
+        FROM local_udhar_transactions
+        ORDER BY entry_datetime ASC, id ASC
+      `)
+      .all() as Array<Record<string, any>>;
+
+    const cashBankAccounts = db
+      .prepare(`
+        SELECT id, account_code, account_name, account_group, current_balance, current_balance_type
+        FROM accounts
+        WHERE LOWER(status) = 'active'
+          AND (
+            account_group IN ('Cash in Hand', 'Bank', 'Bank Accounts')
+            OR account_code IN ('1010', '1020')
+          )
+        ORDER BY CASE WHEN account_code = '1010' THEN 0 WHEN account_group = 'Cash in Hand' THEN 1 ELSE 2 END, account_name ASC
+      `)
+      .all() as Array<Record<string, any>>;
+
+    const receivables = getLocalUdharReceivableSummary(db);
+
+    return res.json({
+      success: true,
+      persons,
+      transactions,
+      cashBankAccounts,
+      receivables,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+/**
+ * GET /api/enhancements/local-udhar/persons/:id/ledger
+ * Returns a person's chronological ledger: Date | Description | Udhar | Received | Balance
+ */
+enhancementsRouter.get('/local-udhar/persons/:id/ledger', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    ensureLocalUdharTables(db);
+    const personId = Number(req.params.id);
+
+    const person = db
+      .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
+      .get(personId) as Record<string, any> | undefined;
+    if (!person) {
+      return res.status(404).json({ success: false, error: 'Person not found.' });
+    }
+
+    const rawTx = db
+      .prepare(`
+        SELECT *
+        FROM local_udhar_transactions
+        WHERE person_id = ?
+        ORDER BY entry_datetime ASC, id ASC
+      `)
+      .all(personId) as Array<Record<string, any>>;
+
+    let runningBalance = 0;
+    const ledger = rawTx.map((tx) => {
+      const udhar = round2(Number(tx.udhar_amount || 0));
+      const received = round2(Number(tx.received_amount || 0));
+      runningBalance = round2(runningBalance + udhar - received);
+
+      let description = '';
+      if (tx.entry_type === 'UDHAR') {
+        description = tx.remarks ? `Udhar - ${tx.remarks}` : 'Udhar';
+      } else {
+        const modePart = tx.payment_mode ? ` (${tx.payment_mode})` : '';
+        const voucherPart = tx.cash_book_voucher_number ? ` [Voucher #${tx.cash_book_voucher_number}]` : '';
+        description = tx.remarks
+          ? `Payment Received${modePart}${voucherPart} - ${tx.remarks}`
+          : `Payment Received${modePart}${voucherPart}`;
+      }
+
+      return {
+        id: tx.id,
+        client_tx_id: tx.client_tx_id,
+        entry_type: tx.entry_type,
+        date: tx.entry_datetime || tx.entry_date,
+        entry_date: tx.entry_date,
+        entry_datetime: tx.entry_datetime,
+        description,
+        udhar,
+        received,
+        balance: runningBalance,
+        payment_mode: tx.payment_mode,
+        cash_book_voucher_id: tx.cash_book_voucher_id,
+        cash_book_voucher_number: tx.cash_book_voucher_number,
+        remarks: tx.remarks,
+      };
+    });
+
+    return res.json({
+      success: true,
+      person,
+      ledger,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+/**
+ * POST /api/enhancements/local-udhar/persons
+ * Add a new occasional credit person (Name required, Mobile optional, no Customer Master account required)
+ */
+enhancementsRouter.post('/local-udhar/persons', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const user = getAuthenticatedUser(req);
+    const body = req.body || {};
+
+    const person = executeAddLocalUdharPerson(db, {
+      client_tx_id: body.client_tx_id,
+      person_name: body.person_name || body.name,
+      mobile_number: body.mobile_number || body.mobile || '',
+      created_by: user.username || 'Super Admin',
+    });
+
+    const receivables = getLocalUdharReceivableSummary(db);
+
+    return res.json({
+      success: true,
+      person,
+      receivables,
+      message: `Added "${person.person_name}" to Local Udhar Register.`,
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+export function executeUpdateLocalUdharPerson(
+  db: ReturnType<typeof getDatabase>,
+  payload: {
+    person_id?: number | string;
+    person_client_tx_id?: string;
+    person_name?: string;
+    name?: string;
+    mobile_number?: string;
+    mobile?: string;
+  }
+): Record<string, any> {
+  ensureLocalUdharTables(db);
+  const existing = resolveLocalUdharPerson(db, {
+    person_id: payload.person_id,
+    person_client_tx_id: payload.person_client_tx_id,
+  });
+  if (!existing) {
+    throw new Error('Person not found in Local Udhar Register.');
+  }
+
+  const cleanName = String(payload.person_name ?? payload.name ?? existing.person_name).trim();
+  if (!cleanName) {
+    throw new Error('Person Name is required.');
+  }
+  const cleanMobile = String(
+    payload.mobile_number ?? payload.mobile ?? existing.mobile_number ?? ''
+  ).trim();
+
+  db.transaction(() => {
+    db.prepare(`
+      UPDATE local_udhar_persons
+      SET person_name = ?, mobile_number = ?, updated_at = datetime('now')
+      WHERE id = ?
+    `).run(cleanName, cleanMobile, existing.id);
+
+    db.prepare(`
+      UPDATE local_udhar_transactions
+      SET person_name = ?, updated_at = datetime('now')
+      WHERE person_id = ?
+    `).run(cleanName, existing.id);
+  })();
+
+  return db.prepare('SELECT * FROM local_udhar_persons WHERE id = ?').get(existing.id) as Record<
+    string,
+    any
+  >;
+}
+
+export function executeUpdateLocalUdharTransaction(
+  db: ReturnType<typeof getDatabase>,
+  payload: {
+    tx_id?: number | string;
+    id?: number | string;
+    entry_client_tx_id?: string;
+    client_tx_id?: string;
+    amount?: number | string;
+    udhar_amount?: number | string;
+    received_amount?: number | string;
+    payment_mode?: 'Cash' | 'Bank' | string;
+    cash_bank_account_id?: number | string | null;
+    remarks?: string;
+    updated_by?: string;
+  }
+): {
+  transaction: Record<string, any>;
+  person: Record<string, any>;
+  cashBookVoucher: Record<string, any> | undefined;
+} {
+  const { controlAccountId } = ensureLocalUdharTables(db);
+
+  let existing: Record<string, any> | undefined;
+  const numId = Number(payload.tx_id ?? payload.id ?? 0);
+  if (numId > 0) {
+    existing = db
+      .prepare('SELECT * FROM local_udhar_transactions WHERE id = ?')
+      .get(numId) as Record<string, any> | undefined;
+  }
+  if (!existing && payload.entry_client_tx_id) {
+    existing = db
+      .prepare('SELECT * FROM local_udhar_transactions WHERE client_tx_id = ? LIMIT 1')
+      .get(String(payload.entry_client_tx_id).trim()) as Record<string, any> | undefined;
+  }
+  if (!existing && payload.client_tx_id) {
+    existing = db
+      .prepare('SELECT * FROM local_udhar_transactions WHERE client_tx_id = ? LIMIT 1')
+      .get(String(payload.client_tx_id).trim()) as Record<string, any> | undefined;
+  }
+
+  if (!existing) {
+    throw new Error('Local Udhar transaction entry not found.');
+  }
+
+  const person = db
+    .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
+    .get(existing.person_id) as Record<string, any> | undefined;
+  if (!person) {
+    throw new Error('Associated Local Udhar person not found.');
+  }
+
+  const entryType = String(existing.entry_type || 'UDHAR').toUpperCase();
+  const updatedBy = String(payload.updated_by || 'Super Admin').trim() || 'Super Admin';
+  const nextRemarks =
+    payload.remarks !== undefined
+      ? String(payload.remarks || '').trim()
+      : String(existing.remarks || '').trim();
+
+  if (entryType === 'UDHAR') {
+    const nextAmount = round2(Number(payload.amount ?? payload.udhar_amount ?? existing.udhar_amount));
+    if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+      throw new Error('Please enter a valid Udhar amount greater than 0.');
+    }
+
+    const oldAmount = round2(Number(existing.udhar_amount || 0));
+
+    db.transaction(() => {
+      db.prepare(`
+        UPDATE local_udhar_transactions
+        SET udhar_amount = ?,
+            remarks = ?,
+            updated_at = datetime('now')
+        WHERE id = ?
+      `).run(nextAmount, nextRemarks, existing!.id);
+
+      recalculateLocalUdharPersonBalance(db, Number(existing!.person_id));
+    })();
+
+    writeProtectedAuditLog({
+      userId: 0,
+      username: updatedBy,
+      userRole: 'Staff',
+      action: 'UPDATE_LOCAL_UDHAR_ENTRY',
+      module: 'Local Udhar Register',
+      recordReference: `Local Udhar #${existing.id} (${person.person_name})`,
+      oldValue: { udhar_amount: oldAmount, remarks: existing.remarks },
+      newValue: { udhar_amount: nextAmount, remarks: nextRemarks },
+      details: `Edited Udhar entry for ${person.person_name}: Rs. ${oldAmount} -> Rs. ${nextAmount}`,
+    });
+
+    const updatedTx = db
+      .prepare('SELECT * FROM local_udhar_transactions WHERE id = ?')
+      .get(existing.id) as Record<string, any>;
+    const updatedPerson = db
+      .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
+      .get(existing.person_id) as Record<string, any>;
+
+    return {
+      transaction: updatedTx,
+      person: updatedPerson,
+      cashBookVoucher: undefined,
+    };
+  }
+
+  // Entry type === 'RECEIVE' -> also update linked Cashbook Receipt & Journal Entry (zero duplicates)
+  const nextAmount = round2(
+    Number(payload.amount ?? payload.received_amount ?? existing.received_amount)
+  );
+  if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+    throw new Error('Please enter a valid received amount greater than 0.');
+  }
+
+  const oldAmount = round2(Number(existing.received_amount || 0));
+  const rawMode = String(payload.payment_mode || existing.payment_mode || 'Cash').trim();
+  const isBankMode = rawMode.toLowerCase() === 'bank';
+  const paymentModeLabel = isBankMode ? 'Bank' : 'Cash';
+
+  let cbAcc: Record<string, any> | undefined;
+  const requestedCbId = Number(
+    payload.cash_bank_account_id !== undefined && payload.cash_bank_account_id !== null
+      ? payload.cash_bank_account_id
+      : 0
+  );
+  if (requestedCbId > 0) {
+    cbAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(requestedCbId) as
+      | Record<string, any>
+      | undefined;
+  } else if (
+    !payload.payment_mode ||
+    String(payload.payment_mode).toLowerCase() === String(existing.payment_mode || '').toLowerCase()
+  ) {
+    if (Number(existing.cash_bank_account_id || 0) > 0) {
+      cbAcc = db
+        .prepare('SELECT * FROM accounts WHERE id = ?')
+        .get(Number(existing.cash_bank_account_id)) as Record<string, any> | undefined;
+    }
+  }
+  if (!cbAcc) {
+    if (isBankMode) {
+      cbAcc = db
+        .prepare(
+          "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_group IN ('Bank', 'Bank Accounts') OR account_code = '1020') ORDER BY CASE WHEN account_code = '1020' THEN 0 ELSE 1 END, id ASC LIMIT 1"
+        )
+        .get() as Record<string, any> | undefined;
+    } else {
+      cbAcc = db
+        .prepare(
+          "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_code = '1010' OR account_group = 'Cash in Hand' OR LOWER(account_name) LIKE '%cash%') ORDER BY CASE WHEN account_code = '1010' THEN 0 ELSE 1 END, id ASC LIMIT 1"
+        )
+        .get() as Record<string, any> | undefined;
+    }
+  }
+
+  const narration = nextRemarks
+    ? `Local Udhar Receipt from ${person.person_name} (${paymentModeLabel}) - ${nextRemarks}`
+    : `Local Udhar Receipt from ${person.person_name} (${paymentModeLabel})`;
+
+  db.transaction(() => {
+    const oldCbAccId = Number(existing!.cash_bank_account_id || 0);
+    const nextCbAccId = Number(cbAcc?.id || oldCbAccId || 0);
+
+    db.prepare(`
+      UPDATE local_udhar_transactions
+      SET received_amount = ?,
+          payment_mode = ?,
+          cash_bank_account_id = ?,
+          cash_bank_account_name = ?,
+          remarks = ?,
+          updated_at = datetime('now')
+      WHERE id = ?
+    `).run(
+      nextAmount,
+      paymentModeLabel,
+      nextCbAccId || null,
+      String(cbAcc?.account_name || existing!.cash_bank_account_name || ''),
+      nextRemarks,
+      existing!.id
+    );
+
+    const voucherId = Number(existing!.cash_book_voucher_id || 0);
+    if (voucherId > 0) {
+      const existingVoucher = db
+        .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
+        .get(voucherId) as Record<string, any> | undefined;
+
+      if (existingVoucher) {
+        const voucherCbId = Number(cbAcc?.id || existingVoucher.cash_bank_account_id || 0);
+        const voucherCbCode = String(cbAcc?.account_code || existingVoucher.cash_bank_account_code || '');
+        const voucherCbName = String(cbAcc?.account_name || existingVoucher.cash_bank_account_name || '');
+
+        db.prepare(`
+          UPDATE cash_book_vouchers
+          SET cash_bank_account_id = ?,
+              cash_bank_account_code = ?,
+              cash_bank_account_name = ?,
+              receipt_amount = ?,
+              net_amount = ?,
+              narration = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(voucherCbId, voucherCbCode, voucherCbName, nextAmount, nextAmount, narration, voucherId);
+
+        const jeId = Number(existingVoucher.journal_entry_id || 0);
+        if (jeId > 0) {
+          db.prepare(`
+            UPDATE journal_entries
+            SET description = ?, total_debit = ?, total_credit = ?
+            WHERE id = ?
+          `).run(narration, nextAmount, nextAmount, jeId);
+
+          db.prepare('DELETE FROM journal_entry_lines WHERE journal_entry_id = ?').run(jeId);
+
+          db.prepare(`
+            INSERT INTO journal_entry_lines (
+              journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+            ) VALUES (?, ?, 'general', ?, 0.0, ?)
+          `).run(jeId, voucherCbId, nextAmount, narration);
+
+          db.prepare(`
+            INSERT INTO journal_entry_lines (
+              journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+            ) VALUES (?, ?, 'general', 0.0, ?, ?)
+          `).run(jeId, controlAccountId, nextAmount, narration);
+        }
+
+        const touched = new Set<number>([
+          Number(existingVoucher.cash_bank_account_id || 0),
+          voucherCbId,
+          controlAccountId,
+        ]);
+        touched.forEach((accId) => {
+          if (accId > 0) recalculateAccountBalance(accId);
+        });
+      }
+    }
+
+    recalculateLocalUdharPersonBalance(db, Number(existing!.person_id));
+  })();
+
+  writeProtectedAuditLog({
+    userId: 0,
+    username: updatedBy,
+    userRole: 'Staff',
+    action: 'UPDATE_LOCAL_UDHAR_PAYMENT',
+    module: 'Local Udhar Register',
+    recordReference: `Local Udhar Payment #${existing.id} (${person.person_name})`,
+    oldValue: {
+      received_amount: oldAmount,
+      payment_mode: existing.payment_mode,
+      remarks: existing.remarks,
+    },
+    newValue: {
+      received_amount: nextAmount,
+      payment_mode: paymentModeLabel,
+      remarks: nextRemarks,
+    },
+    details: `Edited Payment Receipt for ${person.person_name}: Rs. ${oldAmount} -> Rs. ${nextAmount}`,
+  });
+
+  const updatedTx = db
+    .prepare('SELECT * FROM local_udhar_transactions WHERE id = ?')
+    .get(existing.id) as Record<string, any>;
+  const updatedPerson = db
+    .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
+    .get(existing.person_id) as Record<string, any>;
+  const updatedVoucher = updatedTx.cash_book_voucher_id
+    ? (db
+        .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
+        .get(updatedTx.cash_book_voucher_id) as Record<string, any> | undefined)
+    : undefined;
+
+  return {
+    transaction: updatedTx,
+    person: updatedPerson,
+    cashBookVoucher: updatedVoucher,
+  };
+}
+
+/**
+ * PUT /api/enhancements/local-udhar/persons/:id
+ * Update person's name or mobile number
+ */
+enhancementsRouter.put('/local-udhar/persons/:id', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const updated = executeUpdateLocalUdharPerson(db, {
+      person_id: Number(req.params.id),
+      person_name: req.body?.person_name,
+      name: req.body?.name,
+      mobile_number: req.body?.mobile_number,
+      mobile: req.body?.mobile,
+    });
+    return res.json({
+      success: true,
+      person: updated,
+      message: 'Person details updated.',
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+/**
+ * PUT /api/enhancements/local-udhar/transactions/:id
+ * Edit an existing Local Udhar entry (Udhar amount/remarks or Receipt amount/mode/remarks)
+ * and automatically recalculate the person's balance (and linked Cashbook voucher if RECEIVE).
+ */
+enhancementsRouter.put('/local-udhar/transactions/:id', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const user = getAuthenticatedUser(req);
+    const body = req.body || {};
+
+    const result = executeUpdateLocalUdharTransaction(db, {
+      tx_id: Number(req.params.id),
+      entry_client_tx_id: body.entry_client_tx_id,
+      amount: body.amount,
+      udhar_amount: body.udhar_amount,
+      received_amount: body.received_amount,
+      payment_mode: body.payment_mode,
+      cash_bank_account_id: body.cash_bank_account_id,
+      remarks: body.remarks,
+      updated_by: user.username || 'Super Admin',
+    });
+
+    const receivables = getLocalUdharReceivableSummary(db);
+
+    return res.json({
+      success: true,
+      transaction: result.transaction,
+      person: result.person,
+      cashBookVoucher: result.cashBookVoucher,
+      receivables,
+      message: `Updated entry for ${result.person.person_name} successfully.`,
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+/**
+ * POST /api/enhancements/local-udhar/udhar
+ * Add Udhar entry for a person (saves date/time automatically, optional remarks, multiple entries per person)
+ */
+enhancementsRouter.post('/local-udhar/udhar', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const user = getAuthenticatedUser(req);
+    const body = req.body || {};
+
+    const result = executeAddLocalUdharEntry(db, {
+      client_tx_id: body.client_tx_id,
+      person_id: body.person_id,
+      person_client_tx_id: body.person_client_tx_id,
+      person_name: body.person_name,
+      amount: body.amount ?? body.udhar_amount,
+      remarks: body.remarks,
+      entry_date: body.entry_date,
+      entry_datetime: body.entry_datetime,
+      created_by: user.username || 'Super Admin',
+    });
+
+    const receivables = getLocalUdharReceivableSummary(db);
+
+    return res.json({
+      success: true,
+      transaction: result.transaction,
+      person: result.person,
+      receivables,
+      message: `Recorded Udhar of Rs. ${Number(result.transaction.udhar_amount).toLocaleString('en-PK')} for ${result.person.person_name}.`,
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+/**
+ * POST /api/enhancements/local-udhar/receive-payment
+ * Receive Payment from a person (Cash or Bank), automatically creating a linked Receipt entry in existing Cashbook
+ * and reducing the person's outstanding balance with zero duplicate Cashbook entries.
+ */
+enhancementsRouter.post('/local-udhar/receive-payment', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const user = getAuthenticatedUser(req);
+    const body = req.body || {};
+
+    const result = executeReceiveLocalUdharPayment(db, {
+      client_tx_id: body.client_tx_id,
+      person_id: body.person_id,
+      person_client_tx_id: body.person_client_tx_id,
+      person_name: body.person_name,
+      amount: body.amount ?? body.received_amount,
+      payment_mode: body.payment_mode || 'Cash',
+      cash_bank_account_id: body.cash_bank_account_id,
+      remarks: body.remarks,
+      entry_date: body.entry_date,
+      entry_datetime: body.entry_datetime,
+      created_by: user.username || 'Super Admin',
+    });
+
+    const receivables = getLocalUdharReceivableSummary(db);
+
+    return res.json({
+      success: true,
+      transaction: result.transaction,
+      person: result.person,
+      cashBookVoucher: result.cashBookVoucher,
+      receivables,
+      message: `Payment of Rs. ${Number(result.transaction.received_amount).toLocaleString('en-PK')} received from ${result.person.person_name} and linked to Cashbook Receipt #${result.transaction.cash_book_voucher_number}.`,
+    });
+  } catch (err: unknown) {
+    return res.status(400).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+

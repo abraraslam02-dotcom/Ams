@@ -290,6 +290,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     fetchAnalytics(startDate, endDate);
   }, [fetchAnalytics, startDate, endDate]);
 
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const handleSynced = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        void fetchAnalytics(startDate, endDate);
+      }, 250);
+    };
+    window.addEventListener('ams-rehydration-completed', handleSynced);
+    window.addEventListener('ams-data-synchronized', handleSynced);
+    return () => {
+      window.removeEventListener('ams-rehydration-completed', handleSynced);
+      window.removeEventListener('ams-data-synchronized', handleSynced);
+      if (timer) clearTimeout(timer);
+    };
+  }, [fetchAnalytics, startDate, endDate]);
+
   const handleSelectPreset = (nextPreset: DatePreset) => {
     setPreset(nextPreset);
     if (nextPreset !== 'custom') {
@@ -423,16 +440,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     },
     {
       id: 'customer-receivables',
-      title: 'Customer Receivables',
-      numValue: Number(cards.totalReceivables || 0),
+      title: 'Grand Total Receivable',
+      numValue: Number(
+        cards.grandTotalReceivable ??
+          Number(cards.totalReceivables || 0) + Number(cards.localUdharReceivable || 0)
+      ),
       isCurrency: true,
-      subLabel: `${Number(cards.receivablesCustomerCount || 0)} Active Customer Accounts (Dr)`,
+      subLabel: `Customer: ${formatPKR(Number(cards.monthlyCustomerReceivable ?? cards.totalReceivables ?? 0))} | Local Udhar: ${formatPKR(Number(cards.localUdharReceivable || 0))}`,
       delta: null,
       deltaLabel: '',
       icon: ArrowDownLeft,
       iconTone: 'from-amber-500/25 to-orange-600/25 border-amber-400/35 text-amber-300',
       glowTone: 'hover:border-amber-400/45 hover:shadow-[0_22px_45px_-18px_rgba(245,158,11,0.35)]',
-      targetTab: 'aging-receivables' as NavTabId,
+      targetTab: 'local-udhar-register' as NavTabId,
     },
     {
       id: 'supplier-payables',
@@ -1437,13 +1457,53 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   Outstanding Customer Receivables
                 </h3>
               </div>
-              <button
-                type="button"
-                onClick={() => onSelectTab('aging-receivables')}
-                className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 cursor-pointer"
-              >
-                Aging Report →
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => onSelectTab('local-udhar-register')}
+                  className="text-[11px] font-semibold text-emerald-300 hover:text-emerald-200 cursor-pointer"
+                >
+                  Local Udhar Register →
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectTab('aging-receivables')}
+                  className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 cursor-pointer"
+                >
+                  Aging Report →
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2 px-3 py-2.5 border-b border-cyan-400/12 bg-[#0b1633]/60 text-xs">
+              <div>
+                <div className="text-[10px] text-slate-400 uppercase font-semibold">
+                  Monthly Customer Receivable
+                </div>
+                <div className="font-mono font-bold text-slate-100 mt-0.5">
+                  {formatPKR(Number(cards.monthlyCustomerReceivable ?? cards.totalReceivables ?? 0))}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-amber-300 uppercase font-semibold">
+                  Local Udhar Receivable
+                </div>
+                <div className="font-mono font-bold text-amber-300 mt-0.5">
+                  {formatPKR(Number(cards.localUdharReceivable || 0))}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-emerald-300 uppercase font-semibold">
+                  Grand Total Receivable
+                </div>
+                <div className="font-mono font-bold text-emerald-300 mt-0.5">
+                  {formatPKR(
+                    Number(
+                      cards.grandTotalReceivable ??
+                        Number(cards.totalReceivables || 0) + Number(cards.localUdharReceivable || 0)
+                    )
+                  )}
+                </div>
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">

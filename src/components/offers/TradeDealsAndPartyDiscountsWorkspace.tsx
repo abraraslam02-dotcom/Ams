@@ -27,10 +27,13 @@ import {
 } from 'lucide-react';
 import { ReportZoomWrapper } from '../common/PreviewZoomControls';
 import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
-import { formatAppDate, formatAppDateTime, replaceIsoDatesInText, getPakistanDateISO } from '../../utils/formatters';
+import { formatAppDate, formatAppDateTime, replaceIsoDatesInText, getPakistanDateISO, formatPKR } from '../../utils/formatters';
+import { api } from '../../services/api';
+import { printReportDocument } from '../../utils/printEngine';
 
 export type OfferWorkspaceSubTab =
   | 'trade-offers'
+  | 'gift-items'
   | 'party-discounts'
   | 'fifo-batches'
   | 'fifo-movements'
@@ -42,6 +45,15 @@ interface SlabDefinition {
   discount_percent: number;
   bonus_qty: number;
   fixed_discount: number;
+}
+
+interface DealGiftItemRow {
+  gift_item_id: number;
+  gift_item_code: string;
+  gift_item_name: string;
+  gift_quantity: number;
+  gift_unit_cost: number;
+  condition_text: string;
 }
 
 const OFFER_REPORTS_LIST = [
@@ -68,10 +80,12 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
   // Catalog lists for dropdowns
   const [itemsList, setItemsList] = useState<Array<Record<string, any>>>([]);
   const [partiesList, setPartiesList] = useState<Array<Record<string, any>>>([]);
+  const [suppliersList, setSuppliersList] = useState<Array<Record<string, any>>>([]);
   const [townsList, setTownsList] = useState<Array<Record<string, any>>>([]);
   const [salesmenList, setSalesmenList] = useState<Array<Record<string, any>>>([]);
   const [companiesList, setCompaniesList] = useState<string[]>([]);
   const offerReportPrintRef = useRef<HTMLDivElement | null>(null);
+  const giftLedgerPrintRef = useRef<HTMLDivElement | null>(null);
 
   // Trade Offers state
   const [offers, setOffers] = useState<Array<Record<string, any>>>([]);
@@ -83,8 +97,11 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       | 'percentage_discount'
       | 'bonus_quantity'
       | 'fixed_discount'
-      | 'slab_offer',
+      | 'slab_offer'
+      | 'gift_offer',
     scope_type: 'selected_items' as 'all_items' | 'selected_items' | 'company',
+    scheme_scope: 'purchase_and_sales' as 'sales' | 'purchase' | 'purchase_and_sales',
+    supplier_account_id: 0,
     company_name: '',
     item_id: 0,
     variant_id: 0,
@@ -96,15 +113,66 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
     discount_percent: 5,
     fixed_discount_amount: 0,
     bonus_quantity: 1,
+    deal_conditions: '',
     start_date: getPakistanDateISO(),
     end_date: '2027-12-31',
     status: 'Active',
     remarks: '',
   });
+  const [dealGiftItems, setDealGiftItems] = useState<DealGiftItemRow[]>([]);
   const [slabs, setSlabs] = useState<SlabDefinition[]>([
     { min_qty: 10, max_qty: 19, discount_percent: 3, bonus_qty: 1, fixed_discount: 0 },
     { min_qty: 20, max_qty: 49, discount_percent: 5, bonus_qty: 3, fixed_discount: 0 },
     { min_qty: 50, max_qty: 9999, discount_percent: 8, bonus_qty: 10, fixed_discount: 0 },
+  ]);
+
+  // Gift Items & Gift Ledger state (Feature 1)
+  const [giftRecords, setGiftRecords] = useState<Array<Record<string, any>>>([]);
+  const [giftLedger, setGiftLedger] = useState<Array<Record<string, any>>>([]);
+  const [giftSummary, setGiftSummary] = useState<Record<string, any>>({
+    total_records: 0,
+    distinct_gift_items: 0,
+    total_received_qty: 0,
+    total_issued_qty: 0,
+    available_gift_balance_qty: 0,
+    total_gift_cost_value: 0,
+  });
+  const [giftSearch, setGiftSearch] = useState('');
+  const [giftCompanyFilter, setGiftCompanyFilter] = useState('');
+  const [giftSupplierFilter, setGiftSupplierFilter] = useState('');
+  const [giftTypeFilter, setGiftTypeFilter] = useState('ALL');
+  const [editingGiftRecordId, setEditingGiftRecordId] = useState<number | null>(null);
+  const [giftForm, setGiftForm] = useState({
+    transaction_type: 'RECEIVED' as 'RECEIVED' | 'ISSUED',
+    transaction_date: getPakistanDateISO(),
+    supplier_account_id: 0,
+    supplier_name: '',
+    company_name: '',
+    purchase_invoice_number: '',
+    offer_id: 0,
+    deal_details: '',
+    main_item_id: 0,
+    main_purchased_qty: 10,
+    batch_number: '',
+    expiry_date: '2028-12-31',
+    remarks: '',
+  });
+  const [giftEntryRows, setGiftEntryRows] = useState<
+    Array<{
+      gift_item_id: number;
+      gift_quantity: number;
+      gift_unit_cost: number;
+      batch_number: string;
+      expiry_date: string;
+    }>
+  >([
+    {
+      gift_item_id: 0,
+      gift_quantity: 1,
+      gift_unit_cost: 0,
+      batch_number: '',
+      expiry_date: '2028-12-31',
+    },
   ]);
 
   // Party Discounts state
@@ -160,12 +228,11 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
 
   const loadMasterDropdowns = useCallback(async () => {
     try {
-      const [itemsRes, accRes, supMetaRes] = await Promise.all([
-        fetch('/api/items?limit=1000').then((r) => r.json()),
-        fetch('/api/accounts?limit=1000').then((r) => r.json()),
-        fetch('/api/supply/dashboard').then((r) => r.json()),
+      const [itemsRes, accRes] = await Promise.all([
+        api.getItems().catch(() => ({ data: [] })),
+        api.getAccounts().catch(() => ({ data: [] })),
       ]);
-      const rawItems = itemsRes.data || itemsRes.items || [];
+      const rawItems = (itemsRes as any).data || (itemsRes as any).items || [];
       setItemsList(rawItems);
       const compSet = new Set<string>();
       rawItems.forEach((it: any) => {
@@ -173,7 +240,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       });
       setCompaniesList(Array.from(compSet).sort());
 
-      const rawAcc = accRes.data || accRes.accounts || [];
+      const rawAcc = (accRes as any).data || (accRes as any).accounts || [];
       setPartiesList(
         rawAcc.filter(
           (a: any) =>
@@ -181,43 +248,86 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
             String(a.account_type || '').toLowerCase() === 'party'
         )
       );
+      setSuppliersList(
+        rawAcc.filter(
+          (a: any) =>
+            String(a.account_type || '').toLowerCase() === 'supplier' ||
+            String(a.account_type || '').toLowerCase() === 'vendor'
+        )
+      );
 
-      if (supMetaRes) {
+      try {
         const [tRes, sRes] = await Promise.all([
           fetch('/api/supply/towns').then((r) => r.json()),
           fetch('/api/supply/salesmen').then((r) => r.json()),
         ]);
         setTownsList(tRes.towns || []);
         setSalesmenList(sRes.salesmen || []);
+      } catch {
+        // offline fallback for towns/salesmen
       }
     } catch {
       // ignore
     }
   }, []);
 
+  const loadGiftItemsData = useCallback(async () => {
+    try {
+      const res = await api.getGiftItems({
+        search: giftSearch.trim() || undefined,
+        company_name: giftCompanyFilter || undefined,
+        supplier_account_id: giftSupplierFilter || undefined,
+        transaction_type: giftTypeFilter !== 'ALL' ? giftTypeFilter : undefined,
+      });
+      if (res?.success) {
+        setGiftRecords(res.records || []);
+        setGiftLedger(res.ledger || []);
+        setGiftSummary(
+          res.summary || {
+            total_records: 0,
+            distinct_gift_items: 0,
+            total_received_qty: 0,
+            total_issued_qty: 0,
+            available_gift_balance_qty: 0,
+            total_gift_cost_value: 0,
+          }
+        );
+      }
+    } catch {
+      // ignore
+    }
+  }, [giftSearch, giftCompanyFilter, giftSupplierFilter, giftTypeFilter]);
+
   const loadOffersAndDiscounts = useCallback(async () => {
     setLoading(true);
     try {
       const [offRes, pdRes, fifoRes, movRes] = await Promise.all([
-        fetch('/api/enhancements/offers').then((r) => r.json()),
-        fetch('/api/enhancements/party-discounts').then((r) => r.json()),
-        fetch('/api/enhancements/fifo/batches').then((r) => r.json()),
-        fetch('/api/enhancements/fifo/movements?limit=300').then((r) => r.json()),
+        api.getTradeOffers().catch(() => ({ success: true, offers: [] })),
+        fetch('/api/enhancements/party-discounts')
+          .then((r) => r.json())
+          .catch(() => ({ success: false })),
+        fetch('/api/enhancements/fifo/batches')
+          .then((r) => r.json())
+          .catch(() => ({ success: false })),
+        fetch('/api/enhancements/fifo/movements?limit=300')
+          .then((r) => r.json())
+          .catch(() => ({ success: false })),
       ]);
-      if (offRes.success) {
+      if (offRes?.success) {
         setOffers(offRes.offers || []);
         if (offRes.discount_stacking_rule) setStackingRule(offRes.discount_stacking_rule);
       }
-      if (pdRes.success) {
+      if (pdRes?.success) {
         setPartyDiscounts(pdRes.discounts || []);
         setPartyDiscountHistory(pdRes.history || []);
       }
-      if (fifoRes.success) {
+      if (fifoRes?.success) {
         setFifoBatches(fifoRes.batches || []);
       }
-      if (movRes.success) {
+      if (movRes?.success) {
         setFifoMovements(movRes.movements || []);
       }
+      await loadGiftItemsData();
     } catch (err: unknown) {
       setBanner({
         type: 'error',
@@ -226,7 +336,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadGiftItemsData]);
 
   const loadOfferReport = useCallback(async () => {
     try {
@@ -270,6 +380,11 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       const data = await res.json();
       if (data.success) {
         setStackingRule(nextRule);
+        window.dispatchEvent(
+          new CustomEvent('ams-local-data-mutated', {
+            detail: { url: '/api/enhancements/discount-stacking-rule', method: 'PUT', at: Date.now() },
+          }),
+        );
         setBanner({
           type: 'success',
           message: `Discount Stacking Rule updated to: ${
@@ -284,6 +399,12 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
     }
   };
 
+  useEffect(() => {
+    if (subTab === 'gift-items') {
+      loadGiftItemsData();
+    }
+  }, [subTab, loadGiftItemsData]);
+
   const handleSaveOffer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!offerForm.offer_name.trim()) {
@@ -296,7 +417,25 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
         ? chosenItem.variants.find((v: any) => Number(v.id) === Number(offerForm.variant_id))
         : null;
     const chosenParty = partiesList.find((p) => Number(p.id) === Number(offerForm.party_account_id));
+    const chosenSupplier = suppliersList.find(
+      (s) => Number(s.id) === Number(offerForm.supplier_account_id)
+    );
     const chosenSalesman = salesmenList.find((s) => Number(s.id) === Number(offerForm.salesman_id));
+
+    const validGiftItems = dealGiftItems
+      .filter((g) => Number(g.gift_item_id) > 0 && Number(g.gift_quantity) > 0)
+      .map((g) => {
+        const giftObj = itemsList.find((it) => Number(it.id) === Number(g.gift_item_id));
+        return {
+          gift_item_id: Number(g.gift_item_id),
+          gift_item_code: giftObj?.item_code || g.gift_item_code || '',
+          gift_item_name: giftObj?.item_name || g.gift_item_name || '',
+          gift_packing: giftObj?.packing_description || giftObj?.pack_size || '1x1',
+          gift_quantity: Number(g.gift_quantity || 1),
+          gift_unit_cost: Number(g.gift_unit_cost || 0),
+          condition_text: g.condition_text || offerForm.deal_conditions || '',
+        };
+      });
 
     const payload = {
       ...offerForm,
@@ -313,31 +452,39 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
         offerForm.scope_type === 'company'
           ? offerForm.company_name
           : chosenItem?.company_name || offerForm.company_name,
+      supplier_account_id: offerForm.supplier_account_id ? Number(offerForm.supplier_account_id) : null,
+      supplier_name: chosenSupplier?.account_name || '',
       party_account_id: offerForm.party_account_id ? Number(offerForm.party_account_id) : null,
       party_name: chosenParty?.account_name || '',
       salesman_id: offerForm.salesman_id ? Number(offerForm.salesman_id) : null,
       salesman_name: chosenSalesman?.name || '',
       slabs_json: offerForm.offer_type === 'slab_offer' ? JSON.stringify(slabs) : '[]',
+      gift_items: validGiftItems,
+      gift_items_json: JSON.stringify(validGiftItems),
     };
 
     try {
-      const url = editingOfferId
-        ? `/api/enhancements/offers/${editingOfferId}`
-        : '/api/enhancements/offers';
-      const method = editingOfferId ? 'PUT' : 'POST';
-      const res = await fetch(url, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save offer');
+      const data = await api.saveTradeOffer(payload, editingOfferId);
+      if (!data?.success) throw new Error(data?.error || 'Failed to save offer');
+      window.dispatchEvent(
+        new CustomEvent('ams-local-data-mutated', {
+          detail: { url: '/api/enhancements/offers', method: editingOfferId ? 'PUT' : 'POST', at: Date.now() },
+        }),
+      );
       setBanner({
         type: 'success',
-        message: editingOfferId ? 'Trade Offer updated.' : 'New Trade Offer created.',
+        message: editingOfferId
+          ? 'Trade Deal / Offer updated.'
+          : 'New Trade Deal / Offer saved.',
       });
       setEditingOfferId(null);
-      setOfferForm((prev) => ({ ...prev, offer_name: '', remarks: '' }));
+      setOfferForm((prev) => ({
+        ...prev,
+        offer_name: '',
+        deal_conditions: '',
+        remarks: '',
+      }));
+      setDealGiftItems([]);
       await loadOffersAndDiscounts();
     } catch (err: unknown) {
       setBanner({ type: 'error', message: err instanceof Error ? err.message : 'Error saving offer' });
@@ -346,15 +493,219 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
 
   const handleDeleteOffer = async (id: number) => {
     try {
-      const res = await fetch(`/api/enhancements/offers/${id}`, { method: 'DELETE' });
-      const data = await res.json();
-      if (data.success) {
+      const data = await api.deleteTradeOffer(id);
+      if (data?.success) {
+        window.dispatchEvent(
+          new CustomEvent('ams-local-data-mutated', {
+            detail: { url: `/api/enhancements/offers/${id}`, method: 'DELETE', at: Date.now() },
+          }),
+        );
         setBanner({ type: 'success', message: 'Trade Offer deleted.' });
         await loadOffersAndDiscounts();
       }
     } catch {
       // ignore
     }
+  };
+
+  const handleSaveGiftItemRecord = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const validRows = giftEntryRows.filter(
+      (r) => Number(r.gift_item_id) > 0 && Number(r.gift_quantity) > 0
+    );
+    if (validRows.length === 0) {
+      setBanner({
+        type: 'error',
+        message: 'Please select at least one Gift Item from Item Master and enter a valid Gift Quantity.',
+      });
+      return;
+    }
+
+    const chosenSupplier = suppliersList.find(
+      (s) => Number(s.id) === Number(giftForm.supplier_account_id)
+    );
+    const chosenMainItem = itemsList.find(
+      (it) => Number(it.id) === Number(giftForm.main_item_id)
+    );
+    const chosenOffer = offers.find((o) => Number(o.id) === Number(giftForm.offer_id));
+
+    const preparedGiftItems = validRows.map((r) => {
+      const giftObj = itemsList.find((it) => Number(it.id) === Number(r.gift_item_id));
+      return {
+        gift_item_id: Number(r.gift_item_id),
+        gift_item_code: giftObj?.item_code || '',
+        gift_item_name: giftObj?.item_name || '',
+        gift_packing: giftObj?.packing_description || giftObj?.pack_size || '1x1',
+        units_per_pack: Math.max(1, Number(giftObj?.units_per_pack || 1)),
+        gift_quantity: Number(r.gift_quantity || 1),
+        received_quantity:
+          giftForm.transaction_type === 'RECEIVED' ? Number(r.gift_quantity || 1) : 0,
+        issued_quantity:
+          giftForm.transaction_type === 'ISSUED' ? Number(r.gift_quantity || 1) : 0,
+        gift_unit_cost: Number(r.gift_unit_cost || 0),
+        batch_number: r.batch_number || giftForm.batch_number || '',
+        expiry_date: r.expiry_date || giftForm.expiry_date || '2028-12-31',
+      };
+    });
+
+    const firstRow = preparedGiftItems[0];
+    const payload = {
+      transaction_type: giftForm.transaction_type,
+      transaction_date: giftForm.transaction_date || getPakistanDateISO(),
+      supplier_account_id: giftForm.supplier_account_id ? Number(giftForm.supplier_account_id) : null,
+      supplier_name:
+        chosenSupplier?.account_name ||
+        giftForm.supplier_name ||
+        giftForm.company_name ||
+        '',
+      company_name:
+        giftForm.company_name ||
+        chosenMainItem?.company_name ||
+        itemsList.find((it) => Number(it.id) === Number(firstRow.gift_item_id))?.company_name ||
+        '',
+      purchase_invoice_number: giftForm.purchase_invoice_number.trim(),
+      offer_id: giftForm.offer_id ? Number(giftForm.offer_id) : null,
+      offer_code: chosenOffer?.offer_code || '',
+      deal_details:
+        giftForm.deal_details.trim() ||
+        (chosenOffer
+          ? `${chosenOffer.offer_name} (${chosenOffer.deal_conditions || chosenOffer.offer_code})`
+          : ''),
+      main_item_id: giftForm.main_item_id ? Number(giftForm.main_item_id) : null,
+      main_item_code: chosenMainItem?.item_code || '',
+      main_item_name: chosenMainItem?.item_name || '',
+      main_purchased_qty: Number(giftForm.main_purchased_qty || 0),
+      // Also provide top-level fields when editing a single record
+      gift_item_id: firstRow.gift_item_id,
+      gift_item_code: firstRow.gift_item_code,
+      gift_item_name: firstRow.gift_item_name,
+      gift_packing: firstRow.gift_packing,
+      units_per_pack: firstRow.units_per_pack,
+      gift_quantity: firstRow.gift_quantity,
+      received_quantity: firstRow.received_quantity,
+      issued_quantity: firstRow.issued_quantity,
+      gift_unit_cost: firstRow.gift_unit_cost,
+      batch_number: firstRow.batch_number,
+      expiry_date: firstRow.expiry_date,
+      remarks: giftForm.remarks.trim(),
+      gift_items: editingGiftRecordId ? [firstRow] : preparedGiftItems,
+    };
+
+    try {
+      const res = await api.saveGiftItemRecord(payload, editingGiftRecordId);
+      if (!res?.success) throw new Error(res?.error || 'Failed to save gift item record');
+      window.dispatchEvent(
+        new CustomEvent('ams-local-data-mutated', {
+          detail: {
+            url: '/api/enhancements/gift-items',
+            method: editingGiftRecordId ? 'PUT' : 'POST',
+            at: Date.now(),
+          },
+        })
+      );
+      setBanner({
+        type: 'success',
+        message:
+          res.message ||
+          (editingGiftRecordId
+            ? 'Gift item record updated and stock synchronized without duplicate entry.'
+            : `Recorded ${preparedGiftItems.length} gift item(s) and updated Gift Stock Ledger.`),
+      });
+      setEditingGiftRecordId(null);
+      setGiftForm((prev) => ({
+        ...prev,
+        purchase_invoice_number: '',
+        deal_details: '',
+        remarks: '',
+      }));
+      setGiftEntryRows([
+        {
+          gift_item_id: 0,
+          gift_quantity: 1,
+          gift_unit_cost: 0,
+          batch_number: '',
+          expiry_date: '2028-12-31',
+        },
+      ]);
+      await loadGiftItemsData();
+      await loadOffersAndDiscounts();
+    } catch (err: unknown) {
+      setBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to save gift item record',
+      });
+    }
+  };
+
+  const handleDeleteGiftItemRecord = async (id: number) => {
+    try {
+      const res = await api.deleteGiftItemRecord(id);
+      if (res?.success) {
+        window.dispatchEvent(
+          new CustomEvent('ams-local-data-mutated', {
+            detail: { url: `/api/enhancements/gift-items/${id}`, method: 'DELETE', at: Date.now() },
+          })
+        );
+        setBanner({
+          type: 'success',
+          message: 'Gift item record deleted and gift stock reversed.',
+        });
+        await loadGiftItemsData();
+        await loadOffersAndDiscounts();
+      }
+    } catch (err: unknown) {
+      setBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to delete gift item record',
+      });
+    }
+  };
+
+  const handleExportGiftItemsExcel = () => {
+    const wb = XLSX.utils.book_new();
+    const ledgerSheetRows = giftLedger.map((l, idx) => ({
+      'S#': idx + 1,
+      'Gift Item Code': l.gift_item_code,
+      'Gift Item Name': l.gift_item_name,
+      Company: l.company_name || '-',
+      Packing: l.packing || '1x1',
+      'Received Qty': Number(l.total_received_qty || 0),
+      'Issued Qty': Number(l.total_issued_qty || 0),
+      'Available Gift Balance': Number(l.available_balance_qty || 0),
+      'Normal Purchased Stock': Number(l.normal_purchased_stock_packs || 0),
+      'Total Combined Stock': Number(l.total_combined_stock_packs || 0),
+      'Gift Cost Value (Rs)': Number(l.total_gift_cost_value || 0),
+    }));
+    const regSheetRows = giftRecords.map((r, idx) => ({
+      'S#': idx + 1,
+      'Record #': r.record_code,
+      Type: r.transaction_type,
+      Date: formatAppDate(r.transaction_date),
+      'Supplier / Company': r.supplier_name || r.company_name || '-',
+      'Company': r.company_name || '-',
+      'Purchase Invoice #': r.purchase_invoice_number || '-',
+      'Main Purchased Item': r.main_item_name
+        ? `${r.main_item_code ? `${r.main_item_code} - ` : ''}${r.main_item_name} (${r.main_purchased_qty || 0})`
+        : '-',
+      'Gift Item Code': r.gift_item_code,
+      'Gift Item Name': r.gift_item_name,
+      'Received Qty': Number(r.received_quantity || 0),
+      'Issued Qty': Number(r.issued_quantity || 0),
+      'Deal / Offer Details': r.deal_details || '-',
+      'Gift Unit Cost': Number(r.gift_unit_cost || 0),
+      'Total Gift Cost': Number(r.total_gift_cost || 0),
+    }));
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet(ledgerSheetRows),
+      'Gift_Items_Ledger'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet(regSheetRows),
+      'Gift_Items_Register'
+    );
+    XLSX.writeFile(wb, `Abrar_Gift_Items_Ledger_${getPakistanDateISO()}.xlsx`);
   };
 
   const handleSavePartyDiscount = async (e: React.FormEvent) => {
@@ -401,6 +752,11 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save party discount');
+      window.dispatchEvent(
+        new CustomEvent('ams-local-data-mutated', {
+          detail: { url, method, at: Date.now() },
+        }),
+      );
       setBanner({
         type: 'success',
         message: editingPartyDiscId
@@ -422,6 +778,11 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       const res = await fetch(`/api/enhancements/party-discounts/${id}`, { method: 'DELETE' });
       const data = await res.json();
       if (data.success) {
+        window.dispatchEvent(
+          new CustomEvent('ams-local-data-mutated', {
+            detail: { url: `/api/enhancements/party-discounts/${id}`, method: 'DELETE', at: Date.now() },
+          }),
+        );
         setBanner({ type: 'success', message: 'Party Discount rule removed.' });
         await loadOffersAndDiscounts();
       }
@@ -443,6 +804,11 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       });
       const data = await res.json();
       if (data.success) {
+        window.dispatchEvent(
+          new CustomEvent('ams-local-data-mutated', {
+            detail: { url: `/api/enhancements/fifo/batches/${batch.id}/block`, method: 'POST', at: Date.now() },
+          }),
+        );
         setBanner({
           type: 'success',
           message: `Batch ${batch.batch_number} (${batch.item_name}) ${
@@ -470,6 +836,11 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to adjust batch');
+      window.dispatchEvent(
+        new CustomEvent('ams-local-data-mutated', {
+          detail: { url: `/api/enhancements/fifo/batches/${adjustModalBatch.id}/adjust`, method: 'POST', at: Date.now() },
+        }),
+      );
       setBanner({
         type: 'success',
         message: `Batch ${adjustModalBatch.batch_number} adjusted to ${adjustNewPacks} packs & logged in FIFO Movement Ledger.`,
@@ -528,6 +899,19 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
           >
             <Gift className="w-4 h-4 text-amber-500" />
             Trade Deals & Offers ({offers.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('gift-items')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+              subTab === 'gift-items'
+                ? 'bg-emerald-700 text-white shadow-xs'
+                : 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
+            }`}
+          >
+            <Sparkles className="w-4 h-4 text-emerald-500" />
+            Gift Items & Gift Ledger ({giftRecords.length})
           </button>
 
           <button
@@ -683,8 +1067,9 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                 >
                   <option value="percentage_discount">1. Percentage Discount (%)</option>
                   <option value="bonus_quantity">2. Bonus Quantity (Buy X Get Y Free)</option>
-                  <option value="fixed_discount">3. Fixed Amount Discount (Rs.)</option>
-                  <option value="slab_offer">4. Multi-Slab Offer (Quantity Slabs)</option>
+                  <option value="gift_offer">3. Free Gift Items Deal (Purchase / Promo Scheme)</option>
+                  <option value="fixed_discount">4. Fixed Amount Discount (Rs.)</option>
+                  <option value="slab_offer">5. Multi-Slab Offer (Quantity Slabs)</option>
                 </select>
               </div>
 
@@ -702,6 +1087,46 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                   <option value="selected_items">Selected Item</option>
                   <option value="company">Entire Company / Manufacturer</option>
                   <option value="all_items">All Items in Store</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                  Promotional Scheme Scope
+                </label>
+                <select
+                  value={offerForm.scheme_scope}
+                  onChange={(e) =>
+                    setOfferForm((p) => ({ ...p, scheme_scope: e.target.value as any }))
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+                >
+                  <option value="purchase_and_sales">Supplier Purchase & Customer Sales Scheme</option>
+                  <option value="purchase">Supplier / Company Purchase Deal Only</option>
+                  <option value="sales">Customer Sales Promotional Offer Only</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                  Supplier (For Purchase Schemes)
+                </label>
+                <select
+                  value={offerForm.supplier_account_id}
+                  onChange={(e) =>
+                    setOfferForm((p) => ({
+                      ...p,
+                      supplier_account_id: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                >
+                  <option value={0}>-- All / Any Supplier --</option>
+                  {suppliersList.map((sup) => (
+                    <option key={sup.id} value={sup.id}>
+                      {sup.account_name} ({sup.account_code || 'SUP'})
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -961,6 +1386,156 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                 />
               </div>
 
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                  Applicable Purchase / Deal Conditions
+                </label>
+                <input
+                  type="text"
+                  value={offerForm.deal_conditions}
+                  onChange={(e) =>
+                    setOfferForm((p) => ({ ...p, deal_conditions: e.target.value }))
+                  }
+                  placeholder="e.g. Buy 20 Packs of Main Item & Receive Free Gift Item(s)"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                />
+              </div>
+
+              {/* Multi-Gift Items Configuration Section */}
+              <div className="sm:col-span-2 bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-[11px] font-extrabold uppercase text-emerald-900 flex items-center gap-1">
+                      <Gift className="w-3.5 h-3.5 text-emerald-600" />
+                      Free Gift Items Attached to This Deal ({dealGiftItems.length})
+                    </div>
+                    <div className="text-[10px] text-emerald-700">
+                      Attach one or multiple gift items from Item Master with gift quantity & optional cost
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDealGiftItems((prev) => [
+                        ...prev,
+                        {
+                          gift_item_id: 0,
+                          gift_item_code: '',
+                          gift_item_name: '',
+                          gift_quantity: 1,
+                          gift_unit_cost: 0,
+                          condition_text: offerForm.deal_conditions || '',
+                        },
+                      ])
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    + Add Gift Item
+                  </button>
+                </div>
+
+                {dealGiftItems.length === 0 ? (
+                  <div className="text-[11px] text-slate-500 italic">
+                    No free gift items attached yet. Click &ldquo;+ Add Gift Item&rdquo; to attach one or multiple gift items from Item Master.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {dealGiftItems.map((gi, gIdx) => (
+                      <div
+                        key={gIdx}
+                        className="grid grid-cols-12 gap-1.5 items-center bg-white p-2 rounded-lg border border-emerald-200 text-xs"
+                      >
+                        <div className="col-span-6">
+                          <label className="block text-[9px] font-bold text-slate-500 uppercase">
+                            Gift Item (From Item Master)
+                          </label>
+                          <select
+                            value={gi.gift_item_id}
+                            onChange={(e) => {
+                              const idVal = Number(e.target.value);
+                              const found = itemsList.find((it) => Number(it.id) === idVal);
+                              setDealGiftItems((prev) =>
+                                prev.map((row, idx) =>
+                                  idx === gIdx
+                                    ? {
+                                        ...row,
+                                        gift_item_id: idVal,
+                                        gift_item_code: found?.item_code || '',
+                                        gift_item_name: found?.item_name || '',
+                                      }
+                                    : row
+                                )
+                              );
+                            }}
+                            className="w-full px-2 py-1 rounded border border-slate-300 text-[11px]"
+                          >
+                            <option value={0}>-- Select Gift Item --</option>
+                            {itemsList.map((it) => (
+                              <option key={it.id} value={it.id}>
+                                {it.item_code} — {it.item_name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="col-span-2">
+                          <label className="block text-[9px] font-bold text-slate-500 uppercase">
+                            Gift Qty
+                          </label>
+                          <input
+                            type="number"
+                            min="1"
+                            value={gi.gift_quantity}
+                            onChange={(e) =>
+                              setDealGiftItems((prev) =>
+                                prev.map((row, idx) =>
+                                  idx === gIdx
+                                    ? { ...row, gift_quantity: Math.max(1, Number(e.target.value)) }
+                                    : row
+                                )
+                              )
+                            }
+                            className="w-full px-2 py-1 rounded border border-slate-300 text-[11px] font-bold text-emerald-700"
+                          />
+                        </div>
+                        <div className="col-span-3">
+                          <label className="block text-[9px] font-bold text-slate-500 uppercase">
+                            Gift Cost (Optional)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            value={gi.gift_unit_cost}
+                            onChange={(e) =>
+                              setDealGiftItems((prev) =>
+                                prev.map((row, idx) =>
+                                  idx === gIdx
+                                    ? { ...row, gift_unit_cost: Math.max(0, Number(e.target.value)) }
+                                    : row
+                                )
+                              )
+                            }
+                            className="w-full px-2 py-1 rounded border border-slate-300 text-[11px]"
+                          />
+                        </div>
+                        <div className="col-span-1 text-right pt-3">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDealGiftItems((prev) => prev.filter((_, idx) => idx !== gIdx))
+                            }
+                            className="text-rose-600 hover:text-rose-800 font-bold text-xs cursor-pointer"
+                            title="Remove Gift Item"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
                   Optional Town Filter
@@ -1054,12 +1629,38 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                               ? `Company: ${o.company_name}`
                               : 'All Items'}
                           </div>
+                          {(o.supplier_name || o.company_name) && (
+                            <div className="text-[10px] text-indigo-600 font-semibold">
+                              Scheme: {o.supplier_name || o.company_name}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 font-mono font-bold text-emerald-700">
-                          {o.offer_type === 'percentage_discount' && `Min ${o.min_quantity} → ${o.discount_percent}% Off`}
-                          {o.offer_type === 'bonus_quantity' && `Buy ${o.min_quantity} Get +${o.bonus_quantity} Bonus`}
-                          {o.offer_type === 'fixed_discount' && `Min ${o.min_quantity} → Rs.${o.fixed_discount_amount} Off`}
-                          {o.offer_type === 'slab_offer' && `Multi-Slab Scheme`}
+                          <div>
+                            {o.offer_type === 'percentage_discount' && `Min ${o.min_quantity} → ${o.discount_percent}% Off`}
+                            {o.offer_type === 'bonus_quantity' && `Buy ${o.min_quantity} Get +${o.bonus_quantity} Bonus`}
+                            {o.offer_type === 'gift_offer' && `Min ${o.min_quantity} → Free Gift Scheme`}
+                            {o.offer_type === 'fixed_discount' && `Min ${o.min_quantity} → Rs.${o.fixed_discount_amount} Off`}
+                            {o.offer_type === 'slab_offer' && `Multi-Slab Scheme`}
+                          </div>
+                          {Array.isArray(o.gift_items) && o.gift_items.length > 0 && (
+                            <div className="mt-1 space-y-0.5 font-sans">
+                              {o.gift_items.map((gi: any, gIdx: number) => (
+                                <div
+                                  key={gIdx}
+                                  className="text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 rounded px-1.5 py-0.5 inline-block mr-1"
+                                >
+                                  Gift: {gi.gift_item_code ? `${gi.gift_item_code} - ` : ''}
+                                  {gi.gift_item_name} × {gi.gift_quantity}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {o.deal_conditions && (
+                            <div className="text-[10px] font-sans text-slate-500 font-normal mt-0.5">
+                              {o.deal_conditions}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 text-[11px] text-slate-600">
                           {formatAppDate(o.start_date)} → {formatAppDate(o.end_date)}
@@ -1086,6 +1687,8 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                                 offer_name: o.offer_name || '',
                                 offer_type: o.offer_type || 'percentage_discount',
                                 scope_type: o.scope_type || 'selected_items',
+                                scheme_scope: o.scheme_scope || 'purchase_and_sales',
+                                supplier_account_id: Number(o.supplier_account_id || 0),
                                 company_name: o.company_name || '',
                                 item_id: Number(o.item_id || 0),
                                 variant_id: Number(o.variant_id || 0),
@@ -1097,11 +1700,31 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                                 discount_percent: Number(o.discount_percent || 0),
                                 fixed_discount_amount: Number(o.fixed_discount_amount || 0),
                                 bonus_quantity: Number(o.bonus_quantity || 0),
+                                deal_conditions: o.deal_conditions || '',
                                 start_date: o.start_date || '',
                                 end_date: o.end_date || '',
                                 status: o.status || 'Active',
                                 remarks: o.remarks || '',
                               });
+                              const parsedGifts = Array.isArray(o.gift_items)
+                                ? o.gift_items
+                                : (() => {
+                                    try {
+                                      return JSON.parse(o.gift_items_json || '[]');
+                                    } catch {
+                                      return [];
+                                    }
+                                  })();
+                              setDealGiftItems(
+                                parsedGifts.map((g: any) => ({
+                                  gift_item_id: Number(g.gift_item_id || 0),
+                                  gift_item_code: g.gift_item_code || '',
+                                  gift_item_name: g.gift_item_name || '',
+                                  gift_quantity: Number(g.gift_quantity || 1),
+                                  gift_unit_cost: Number(g.gift_unit_cost || 0),
+                                  condition_text: g.condition_text || '',
+                                }))
+                              );
                             }}
                             className="p-1.5 rounded hover:bg-slate-200 text-slate-600 cursor-pointer"
                           >
@@ -1120,6 +1743,728 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* SUB-TAB 1B: GIFT ITEMS MANAGEMENT & SEPARATE GIFT ITEMS LEDGER      */}
+      {/* =================================================================== */}
+      {subTab === 'gift-items' && (
+        <div className="space-y-4">
+          {/* Top Summary Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs">
+              <div className="text-[11px] font-bold uppercase text-slate-500">
+                Total Gift Quantity Received
+              </div>
+              <div className="text-2xl font-black text-emerald-700 font-mono mt-1">
+                {Number(giftSummary.total_received_qty || 0)} Packs
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Across {Number(giftSummary.distinct_gift_items || 0)} distinct gift items
+              </div>
+            </div>
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs">
+              <div className="text-[11px] font-bold uppercase text-slate-500">
+                Total Gift Quantity Issued
+              </div>
+              <div className="text-2xl font-black text-amber-600 font-mono mt-1">
+                {Number(giftSummary.total_issued_qty || 0)} Packs
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Promotional / customer gift issues
+              </div>
+            </div>
+            <div className="bg-white rounded-2xl border border-emerald-200 p-4 shadow-xs">
+              <div className="text-[11px] font-bold uppercase text-emerald-700">
+                Available Free Gift Stock Balance
+              </div>
+              <div className="text-2xl font-black text-emerald-800 font-mono mt-1">
+                {Number(giftSummary.available_gift_balance_qty || 0)} Packs
+              </div>
+              <div className="text-[11px] text-emerald-700 mt-0.5">
+                Tracked separately from normal purchased stock
+              </div>
+            </div>
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs">
+              <div className="text-[11px] font-bold uppercase text-slate-500">
+                Recorded Gift Item Cost Value
+              </div>
+              <div className="text-2xl font-black text-slate-900 font-mono mt-1">
+                {formatPKR(Number(giftSummary.total_gift_cost_value || 0))}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {Number(giftSummary.total_records || 0)} gift ledger transactions
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Left Form: Receive / Issue Gift Items */}
+            <form
+              onSubmit={handleSaveGiftItemRecord}
+              className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-3.5 print:hidden"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-emerald-600" />
+                    {editingGiftRecordId
+                      ? 'Edit Gift Item Transaction (Duplicate-Safe)'
+                      : 'Record Free Gift Items (Supplier / Company Scheme)'}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Automatically updates stock as Free-of-Cost Gift Stock and posts to the Gift Items Ledger.
+                  </p>
+                </div>
+                {editingGiftRecordId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingGiftRecordId(null);
+                      setGiftEntryRows([
+                        {
+                          gift_item_id: 0,
+                          gift_quantity: 1,
+                          gift_unit_cost: 0,
+                          batch_number: '',
+                          expiry_date: '2028-12-31',
+                        },
+                      ]);
+                    }}
+                    className="text-xs font-bold text-rose-600 hover:underline cursor-pointer"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Transaction Type *
+                  </label>
+                  <select
+                    value={giftForm.transaction_type}
+                    onChange={(e) =>
+                      setGiftForm((p) => ({
+                        ...p,
+                        transaction_type: e.target.value as 'RECEIVED' | 'ISSUED',
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold"
+                  >
+                    <option value="RECEIVED">1. Gift Received from Supplier / Company (+Stock)</option>
+                    <option value="ISSUED">2. Gift Issued on Deal / Promotion (-Stock)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Date *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={giftForm.transaction_date}
+                    onChange={(e) =>
+                      setGiftForm((p) => ({ ...p, transaction_date: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Supplier Name
+                  </label>
+                  <select
+                    value={giftForm.supplier_account_id}
+                    onChange={(e) => {
+                      const supId = Number(e.target.value);
+                      const sup = suppliersList.find((s) => Number(s.id) === supId);
+                      setGiftForm((p) => ({
+                        ...p,
+                        supplier_account_id: supId,
+                        supplier_name: sup?.account_name || p.supplier_name,
+                      }));
+                    }}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  >
+                    <option value={0}>-- Select Supplier --</option>
+                    {suppliersList.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.account_name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Company Name
+                  </label>
+                  <select
+                    value={giftForm.company_name}
+                    onChange={(e) =>
+                      setGiftForm((p) => ({ ...p, company_name: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  >
+                    <option value="">-- Select Company --</option>
+                    {companiesList.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Purchase Invoice Number
+                  </label>
+                  <input
+                    type="text"
+                    value={giftForm.purchase_invoice_number}
+                    onChange={(e) =>
+                      setGiftForm((p) => ({ ...p, purchase_invoice_number: e.target.value }))
+                    }
+                    placeholder="e.g. PUR-2026-0042"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Linked Deal / Promotional Scheme
+                  </label>
+                  <select
+                    value={giftForm.offer_id}
+                    onChange={(e) => {
+                      const offId = Number(e.target.value);
+                      const chosen = offers.find((o) => Number(o.id) === offId);
+                      setGiftForm((p) => ({
+                        ...p,
+                        offer_id: offId,
+                        company_name: chosen?.company_name || p.company_name,
+                        supplier_account_id:
+                          Number(chosen?.supplier_account_id || 0) || p.supplier_account_id,
+                        main_item_id: Number(chosen?.item_id || 0) || p.main_item_id,
+                        main_purchased_qty:
+                          Number(chosen?.min_quantity || 0) || p.main_purchased_qty,
+                        deal_details: chosen
+                          ? `${chosen.offer_name}${chosen.deal_conditions ? ` — ${chosen.deal_conditions}` : ''}`
+                          : p.deal_details,
+                      }));
+                      if (chosen && Array.isArray(chosen.gift_items) && chosen.gift_items.length > 0) {
+                        setGiftEntryRows(
+                          chosen.gift_items.map((g: any) => ({
+                            gift_item_id: Number(g.gift_item_id || 0),
+                            gift_quantity: Number(g.gift_quantity || 1),
+                            gift_unit_cost: Number(g.gift_unit_cost || 0),
+                            batch_number: '',
+                            expiry_date: '2028-12-31',
+                          }))
+                        );
+                      }
+                    }}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  >
+                    <option value={0}>-- Custom / Direct Supplier Deal --</option>
+                    {offers.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.offer_code} — {o.offer_name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Main Purchased Item
+                  </label>
+                  <select
+                    value={giftForm.main_item_id}
+                    onChange={(e) => {
+                      const mainId = Number(e.target.value);
+                      const mainObj = itemsList.find((it) => Number(it.id) === mainId);
+                      setGiftForm((p) => ({
+                        ...p,
+                        main_item_id: mainId,
+                        company_name: p.company_name || mainObj?.company_name || '',
+                      }));
+                    }}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  >
+                    <option value={0}>-- Select Main Purchased Item --</option>
+                    {itemsList.map((it) => (
+                      <option key={it.id} value={it.id}>
+                        {it.item_code} — {it.item_name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Main Item Purchased Qty
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={giftForm.main_purchased_qty}
+                    onChange={(e) =>
+                      setGiftForm((p) => ({
+                        ...p,
+                        main_purchased_qty: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Deal / Offer Details & Conditions
+                  </label>
+                  <input
+                    type="text"
+                    value={giftForm.deal_details}
+                    onChange={(e) =>
+                      setGiftForm((p) => ({ ...p, deal_details: e.target.value }))
+                    }
+                    placeholder="e.g. Buy 50 Packs of Augmentin, Get 5 Packs Panadol CF Free"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  />
+                </div>
+              </div>
+
+              {/* Multi-Gift Item Rows */}
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-extrabold uppercase text-slate-800">
+                    Gift Items from Item Master ({giftEntryRows.length})
+                  </span>
+                  {!editingGiftRecordId && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGiftEntryRows((prev) => [
+                          ...prev,
+                          {
+                            gift_item_id: 0,
+                            gift_quantity: 1,
+                            gift_unit_cost: 0,
+                            batch_number: '',
+                            expiry_date: '2028-12-31',
+                          },
+                        ])
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      + Add Another Gift Item
+                    </button>
+                  )}
+                </div>
+
+                {giftEntryRows.map((row, idx) => (
+                  <div
+                    key={idx}
+                    className="grid grid-cols-12 gap-2 items-end bg-white p-2.5 rounded-lg border border-slate-200"
+                  >
+                    <div className="col-span-12 sm:col-span-6">
+                      <label className="block text-[10px] font-bold text-slate-600 uppercase mb-0.5">
+                        Gift Item (Code & Name) *
+                      </label>
+                      <select
+                        required
+                        value={row.gift_item_id}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setGiftEntryRows((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, gift_item_id: val } : r))
+                          );
+                        }}
+                        className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs"
+                      >
+                        <option value={0}>-- Select Gift Item --</option>
+                        {itemsList.map((it) => (
+                          <option key={it.id} value={it.id}>
+                            {it.item_code} — {it.item_name} ({it.company_name || 'General'})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="col-span-5 sm:col-span-2">
+                      <label className="block text-[10px] font-bold text-slate-600 uppercase mb-0.5">
+                        Gift Qty *
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        required
+                        value={row.gift_quantity}
+                        onChange={(e) =>
+                          setGiftEntryRows((prev) =>
+                            prev.map((r, i) =>
+                              i === idx
+                                ? { ...r, gift_quantity: Math.max(1, Number(e.target.value)) }
+                                : r
+                            )
+                          )
+                        }
+                        className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs font-bold text-emerald-700"
+                      />
+                    </div>
+
+                    <div className="col-span-5 sm:col-span-3">
+                      <label className="block text-[10px] font-bold text-slate-600 uppercase mb-0.5">
+                        Gift Cost (If Applicable)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={row.gift_unit_cost}
+                        onChange={(e) =>
+                          setGiftEntryRows((prev) =>
+                            prev.map((r, i) =>
+                              i === idx
+                                ? { ...r, gift_unit_cost: Math.max(0, Number(e.target.value)) }
+                                : r
+                            )
+                          )
+                        }
+                        className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs"
+                      />
+                    </div>
+
+                    <div className="col-span-2 sm:col-span-1 text-right">
+                      {giftEntryRows.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setGiftEntryRows((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="p-1.5 text-rose-600 hover:bg-rose-50 rounded font-bold text-xs cursor-pointer"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                <Plus className="w-4 h-4" />
+                {editingGiftRecordId
+                  ? 'Update Gift Item Record & Recalculate Gift Stock'
+                  : 'Save Gift Item(s) & Update Gift Stock Ledger'}
+              </button>
+            </form>
+
+            {/* Right Column: Separate Gift Items Ledger + Gift Items Received/Issued Register */}
+            <div className="lg:col-span-7 space-y-4">
+              {/* Filter & Print Bar */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-xs flex flex-wrap items-center justify-between gap-2 print:hidden">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={giftSearch}
+                    onChange={(e) => setGiftSearch(e.target.value)}
+                    placeholder="Search gift item, invoice #, supplier..."
+                    className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs w-52"
+                  />
+                  <select
+                    value={giftCompanyFilter}
+                    onChange={(e) => setGiftCompanyFilter(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-300 text-xs"
+                  >
+                    <option value="">All Companies</option>
+                    {companiesList.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={giftTypeFilter}
+                    onChange={(e) => setGiftTypeFilter(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-300 text-xs font-semibold"
+                  >
+                    <option value="ALL">All Transactions</option>
+                    <option value="RECEIVED">Received From Suppliers</option>
+                    <option value="ISSUED">Issued on Promotions</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleExportGiftItemsExcel}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    Excel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (giftLedgerPrintRef.current) {
+                        printReportDocument(
+                          giftLedgerPrintRef.current,
+                          'Abrar Medical Store - Gift Items Ledger & Register',
+                          { orientation: 'portrait', paperSize: 'a4' }
+                        );
+                      } else {
+                        window.print();
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    Print Ledger
+                  </button>
+                </div>
+              </div>
+
+              <div ref={giftLedgerPrintRef} className="space-y-4">
+                {/* Separate Gift Items Ledger Table */}
+                <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+                  <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between bg-emerald-50/50">
+                    <div>
+                      <h3 className="text-sm font-extrabold text-slate-900">
+                        Separate Gift Items Ledger ({giftLedger.length} Items)
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        Distinguishes free-of-cost gift stock from normally purchased stock (Received Qty, Issued Qty & Available Balance)
+                      </p>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-[10px] text-slate-600 uppercase">
+                          <th className="py-2 px-3">Gift Item Code</th>
+                          <th className="py-2 px-3">Gift Item Name</th>
+                          <th className="py-2 px-3">Company</th>
+                          <th className="py-2 px-3 text-right">Received Qty</th>
+                          <th className="py-2 px-3 text-right">Issued Qty</th>
+                          <th className="py-2 px-3 text-right text-emerald-700 font-extrabold">
+                            Available Gift Balance
+                          </th>
+                          <th className="py-2 px-3 text-right">Normal Purchased Stock</th>
+                          <th className="py-2 px-3 text-right">Total Combined Stock</th>
+                          <th className="py-2 px-3 text-right">Gift Cost Value</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono">
+                        {giftLedger.length === 0 ? (
+                          <tr>
+                            <td colSpan={9} className="py-6 text-center text-slate-400 font-sans">
+                              No gift items recorded in the Gift Items Ledger yet.
+                            </td>
+                          </tr>
+                        ) : (
+                          giftLedger.map((row) => (
+                            <tr key={row.gift_item_id} className="hover:bg-slate-50">
+                              <td className="py-2 px-3 font-bold text-emerald-700">
+                                {row.gift_item_code}
+                              </td>
+                              <td className="py-2 px-3 font-sans font-bold text-slate-900">
+                                {row.gift_item_name}
+                              </td>
+                              <td className="py-2 px-3 font-sans text-slate-600">
+                                {row.company_name || '-'}
+                              </td>
+                              <td className="py-2 px-3 text-right font-bold text-emerald-700">
+                                {Number(row.total_received_qty || 0)}
+                              </td>
+                              <td className="py-2 px-3 text-right font-bold text-amber-600">
+                                {Number(row.total_issued_qty || 0)}
+                              </td>
+                              <td className="py-2 px-3 text-right font-black text-emerald-800 bg-emerald-50/60">
+                                {Number(row.available_balance_qty || 0)}
+                              </td>
+                              <td className="py-2 px-3 text-right text-slate-600">
+                                {Number(row.normal_purchased_stock_packs || 0)}
+                              </td>
+                              <td className="py-2 px-3 text-right font-bold text-slate-900">
+                                {Number(row.total_combined_stock_packs || 0)}
+                              </td>
+                              <td className="py-2 px-3 text-right text-slate-700">
+                                {formatPKR(Number(row.total_gift_cost_value || 0), false)}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Detailed Gift Items Received & Issued Register */}
+                <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+                  <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
+                    <h3 className="text-sm font-extrabold text-slate-900">
+                      Gift Items Received & Issued Register ({giftRecords.length})
+                    </h3>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-[10px] text-slate-600 uppercase">
+                          <th className="py-2 px-2.5">Date</th>
+                          <th className="py-2 px-2.5">Supplier / Company</th>
+                          <th className="py-2 px-2.5">Purchase Inv #</th>
+                          <th className="py-2 px-2.5">Main Purchased Item</th>
+                          <th className="py-2 px-2.5">Gift Item Code & Name</th>
+                          <th className="py-2 px-2.5 text-center">Gift Qty</th>
+                          <th className="py-2 px-2.5">Deal / Offer Details</th>
+                          <th className="py-2 px-2.5 text-right">Gift Cost</th>
+                          <th className="py-2 px-2.5 text-right print:hidden">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {giftRecords.length === 0 ? (
+                          <tr>
+                            <td colSpan={9} className="py-8 text-center text-slate-400">
+                              No gift transactions found. Use the form on the left to record gift items received from suppliers/companies.
+                            </td>
+                          </tr>
+                        ) : (
+                          giftRecords.map((rec) => {
+                            const isIssued =
+                              String(rec.transaction_type || '').toUpperCase() === 'ISSUED';
+                            const qty = isIssued
+                              ? Number(rec.issued_quantity || 0)
+                              : Number(rec.received_quantity || 0);
+                            return (
+                              <tr key={rec.id} className="hover:bg-slate-50">
+                                <td className="py-2 px-2.5 font-mono text-[11px] whitespace-nowrap">
+                                  <div>{formatAppDate(rec.transaction_date)}</div>
+                                  <div className="text-[10px] text-slate-400">{rec.record_code}</div>
+                                </td>
+                                <td className="py-2 px-2.5">
+                                  <div className="font-bold text-slate-900">
+                                    {rec.supplier_name || rec.company_name || '-'}
+                                  </div>
+                                  {rec.company_name && rec.supplier_name && (
+                                    <div className="text-[10px] text-slate-500">{rec.company_name}</div>
+                                  )}
+                                </td>
+                                <td className="py-2 px-2.5 font-mono text-indigo-700 font-semibold">
+                                  {rec.purchase_invoice_number || '-'}
+                                </td>
+                                <td className="py-2 px-2.5 text-[11px]">
+                                  {rec.main_item_name ? (
+                                    <>
+                                      <div className="font-semibold text-slate-800">
+                                        {rec.main_item_code ? `${rec.main_item_code} — ` : ''}
+                                        {rec.main_item_name}
+                                      </div>
+                                      {Number(rec.main_purchased_qty || 0) > 0 && (
+                                        <div className="text-[10px] text-slate-500">
+                                          Purchased Qty: {rec.main_purchased_qty}
+                                        </div>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <span className="text-slate-400">—</span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-2.5">
+                                  <div className="font-bold text-emerald-800">
+                                    {rec.gift_item_code} — {rec.gift_item_name}
+                                  </div>
+                                  <span
+                                    className={`inline-block px-1.5 py-0.2 rounded text-[9px] font-bold ${
+                                      isIssued
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-emerald-100 text-emerald-800'
+                                    }`}
+                                  >
+                                    {isIssued ? 'ISSUED (-)' : 'RECEIVED FREE (+)'}
+                                  </span>
+                                </td>
+                                <td className="py-2 px-2.5 text-center font-mono font-black text-sm text-emerald-700">
+                                  {isIssued ? `-${qty}` : `+${qty}`}
+                                </td>
+                                <td className="py-2 px-2.5 text-[11px] text-slate-600">
+                                  {rec.deal_details || rec.remarks || '-'}
+                                </td>
+                                <td className="py-2 px-2.5 text-right font-mono">
+                                  {Number(rec.total_gift_cost || 0) > 0
+                                    ? formatPKR(Number(rec.total_gift_cost || 0), false)
+                                    : 'Free (0.00)'}
+                                </td>
+                                <td className="py-2 px-2.5 text-right space-x-1 whitespace-nowrap print:hidden">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingGiftRecordId(Number(rec.id));
+                                      setGiftForm({
+                                        transaction_type:
+                                          String(rec.transaction_type || '').toUpperCase() === 'ISSUED'
+                                            ? 'ISSUED'
+                                            : 'RECEIVED',
+                                        transaction_date:
+                                          rec.transaction_date || getPakistanDateISO(),
+                                        supplier_account_id: Number(rec.supplier_account_id || 0),
+                                        supplier_name: rec.supplier_name || '',
+                                        company_name: rec.company_name || '',
+                                        purchase_invoice_number:
+                                          rec.purchase_invoice_number || '',
+                                        offer_id: Number(rec.offer_id || 0),
+                                        deal_details: rec.deal_details || '',
+                                        main_item_id: Number(rec.main_item_id || 0),
+                                        main_purchased_qty: Number(rec.main_purchased_qty || 0),
+                                        batch_number: rec.batch_number || '',
+                                        expiry_date: rec.expiry_date || '2028-12-31',
+                                        remarks: rec.remarks || '',
+                                      });
+                                      setGiftEntryRows([
+                                        {
+                                          gift_item_id: Number(rec.gift_item_id || 0),
+                                          gift_quantity: qty || 1,
+                                          gift_unit_cost: Number(rec.gift_unit_cost || 0),
+                                          batch_number: rec.batch_number || '',
+                                          expiry_date: rec.expiry_date || '2028-12-31',
+                                        },
+                                      ]);
+                                    }}
+                                    className="p-1.5 rounded hover:bg-slate-200 text-slate-600 cursor-pointer"
+                                    title="Edit Gift Record"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteGiftItemRecord(Number(rec.id))}
+                                    className="p-1.5 rounded hover:bg-rose-100 text-rose-600 cursor-pointer"
+                                    title="Delete & Reverse Stock"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>

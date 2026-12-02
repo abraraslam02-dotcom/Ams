@@ -2,7 +2,11 @@ import { getPakistanDateISO } from '../utils/pakistanTime.ts';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getDatabase } from '../db/connection.ts';
-import { recalculateAccountBalance } from './accounts.ts';
+import {
+  recalculateAccountBalance,
+  ensureCitiesTableAndSync,
+  normalizeFilerStatusValue,
+} from './accounts.ts';
 import { round2, parsePacking } from './purchases.ts';
 import {
   allocateNextInvoiceNumber,
@@ -914,6 +918,7 @@ supplyRouter.delete('/salesmen/:id', (req: Request, res: Response) => {
 supplyRouter.get('/towns', (_req: Request, res: Response) => {
   try {
     const db = getDatabase();
+    ensureCitiesTableAndSync(db);
     const towns = db
       .prepare('SELECT * FROM towns ORDER BY town_name ASC')
       .all() as Array<Record<string, unknown>>;
@@ -1033,10 +1038,12 @@ supplyRouter.post('/towns', (req: Request, res: Response) => {
       }
     }
 
-    // Sync any accounts whose city/town_name matches
+    // Sync any accounts whose city/town_name matches without overwriting an existing distinct city
     db.prepare(
-      'UPDATE accounts SET town_id = ?, town_name = ?, city = ? WHERE LOWER(city) = LOWER(?) OR LOWER(town_name) = LOWER(?)'
+      "UPDATE accounts SET town_id = ?, town_name = ?, city = COALESCE(NULLIF(TRIM(city), ''), ?) WHERE LOWER(TRIM(city)) = LOWER(?) OR LOWER(TRIM(town_name)) = LOWER(?)"
     ).run(townId, townName, townName, townName, townName);
+
+    ensureCitiesTableAndSync(db);
 
     recordAudit(req, 'SUPPLY_TOWN_CREATED', `Created Town ${townName} (${townCode})`);
     const record = db.prepare('SELECT * FROM towns WHERE id = ?').get(townId);
@@ -3921,7 +3928,7 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
         invoiceDate,
         customerAccountId,
         String(ps.party_name),
-        String(freshCust?.filer_status || 'Non-Filer'),
+        normalizeFilerStatusValue(freshCust?.filer_status, 'Non-Filer'),
         supply.salesman_id,
         String(supply.salesman_name || ''),
         invoiceDate,

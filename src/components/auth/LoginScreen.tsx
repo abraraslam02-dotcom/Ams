@@ -8,6 +8,8 @@ import {
   AlertCircle,
   CheckCircle2,
   RefreshCw,
+  WifiOff,
+  HardDrive,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { ForgotPasswordModal } from './ForgotPasswordModal';
@@ -25,19 +27,31 @@ export const LoginScreen: React.FC = () => {
   const [showForgotModal, setShowForgotModal] = useState(false);
   const [passwordResetSuccess, setPasswordResetSuccess] = useState(false);
   const [serverBuildInfo, setServerBuildInfo] = useState<{ buildId?: string; buildHash?: string } | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
 
   useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
     let cancelled = false;
-    fetch(`/version.json?t=${Date.now()}`, { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data && typeof data.buildId === 'string') {
-          setServerBuildInfo({ buildId: data.buildId, buildHash: data.buildHash });
-        }
-      })
-      .catch(() => {});
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      fetch(`/version.json?t=${Date.now()}`, { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!cancelled && data && typeof data.buildId === 'string') {
+            setServerBuildInfo({ buildId: data.buildId, buildHash: data.buildHash });
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       cancelled = true;
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
     };
   }, []);
 
@@ -82,10 +96,36 @@ export const LoginScreen: React.FC = () => {
           <p className="text-xs text-slate-400 mt-1 font-medium">
             Pharmacy ERP &amp; Retail Management System
           </p>
+          <div className="mt-3 flex items-center justify-center">
+            {!isOnline ? (
+              <span
+                data-testid="login-offline-indicator"
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-400/40"
+              >
+                <WifiOff className="w-3.5 h-3.5 text-amber-400" />
+                <span>OFFLINE MODE • Local Workstation Login Active</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Local-First Database Ready • Offline Capable</span>
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Login Form Body */}
         <div className="p-8">
+          {!isOnline && (
+            <div className="mb-5 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
+              <WifiOff className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div className="leading-relaxed">
+                <span className="font-bold block">Offline Mode Active (No Internet Connection)</span>
+                Sign in with your cached workstation credentials. All sales, purchases, payments, and inventory updates will be saved to your local database and queued for Manual Sync.
+              </div>
+            </div>
+          )}
+
           {passwordResetSuccess && (
             <div className="mb-5 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center gap-2.5">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />

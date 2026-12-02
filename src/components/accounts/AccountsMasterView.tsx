@@ -707,7 +707,7 @@ export const AccountsMasterView: React.FC<AccountsMasterViewProps> = ({
                   className="py-2.5 px-3 cursor-pointer hover:text-emerald-700"
                 >
                   <div className="flex items-center gap-1">
-                    <span>Account Name & Hierarchy</span>
+                    <span>Party / Account Name</span>
                     <ArrowUpDown className="w-3 h-3 text-slate-400" />
                   </div>
                 </th>
@@ -721,7 +721,16 @@ export const AccountsMasterView: React.FC<AccountsMasterViewProps> = ({
                   onClick={() => handleSort('account_group')}
                   className="py-2.5 px-3 cursor-pointer hover:text-emerald-700"
                 >
-                  Account Group
+                  Party Type / Group
+                </th>
+                <th
+                  onClick={() => handleSort('city')}
+                  className="py-2.5 px-3 cursor-pointer hover:text-emerald-700 whitespace-nowrap"
+                >
+                  <div className="flex items-center gap-1">
+                    <span>City</span>
+                    <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                  </div>
                 </th>
                 <th
                   onClick={() => handleSort('town_name')}
@@ -760,7 +769,8 @@ export const AccountsMasterView: React.FC<AccountsMasterViewProps> = ({
                     <ArrowUpDown className="w-3 h-3 text-slate-400" />
                   </div>
                 </th>
-                <th className="py-2.5 px-3">Contact & Address</th>
+                <th className="py-2.5 px-3">Address</th>
+                <th className="py-2.5 px-3">Contact Number</th>
                 <th className="py-2.5 px-2.5 text-center">Status</th>
                 <th className="py-2.5 px-3 text-right sticky right-0 bg-slate-50 shadow-[-4px_0_6px_-2px_rgba(0,0,0,0.05)]">
                   Actions
@@ -771,14 +781,14 @@ export const AccountsMasterView: React.FC<AccountsMasterViewProps> = ({
             <tbody className="divide-y divide-slate-100">
               {loading && displayAccounts.length === 0 ? (
                 <tr>
-                  <td colSpan={12} className="py-12 text-center text-slate-500">
+                  <td colSpan={14} className="py-12 text-center text-slate-500">
                     <RefreshCw className="w-5 h-5 animate-spin mx-auto text-emerald-600 mb-2" />
                     <span>Loading Chart of Accounts...</span>
                   </td>
                 </tr>
               ) : displayAccounts.length === 0 ? (
                 <tr>
-                  <td colSpan={12} className="py-12 text-center text-slate-500">
+                  <td colSpan={14} className="py-12 text-center text-slate-500">
                     <div className="max-w-md mx-auto space-y-2">
                       <Users2 className="w-8 h-8 text-slate-400 mx-auto" />
                       <div className="font-bold text-slate-800 text-sm">
@@ -889,6 +899,17 @@ export const AccountsMasterView: React.FC<AccountsMasterViewProps> = ({
                         </span>
                       </td>
 
+                      {/* City */}
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        {acc.city || acc.town_name ? (
+                          <span className="font-semibold text-slate-800 bg-blue-50 px-2 py-0.5 rounded text-[11px] border border-blue-200">
+                            {acc.city || acc.town_name}
+                          </span>
+                        ) : (
+                          <span className="text-slate-300">—</span>
+                        )}
+                      </td>
+
                       {/* Town */}
                       <td className="py-2.5 px-3 whitespace-nowrap">
                         {acc.town_name || acc.city ? (
@@ -951,21 +972,29 @@ export const AccountsMasterView: React.FC<AccountsMasterViewProps> = ({
                         </span>
                       </td>
 
-                      {/* Contact & Address */}
-                      <td className="py-2.5 px-3 max-w-[210px]">
-                        {acc.contact_person || acc.phone || acc.address ? (
+                      {/* Address */}
+                      <td className="py-2.5 px-3 max-w-[190px]">
+                        {acc.address ? (
+                          <div className="text-[11px] text-slate-700 truncate" title={acc.address}>
+                            {acc.address}
+                          </div>
+                        ) : (
+                          <span className="text-slate-300">—</span>
+                        )}
+                      </td>
+
+                      {/* Contact Number */}
+                      <td className="py-2.5 px-3 max-w-[160px]">
+                        {acc.phone || acc.contact_person ? (
                           <div className="truncate space-y-0.5">
-                            {(acc.contact_person || acc.phone) && (
-                              <div className="text-[11px] text-slate-800 font-medium truncate">
-                                {acc.contact_person}
-                                {acc.contact_person && acc.phone ? ' • ' : ''}
-                                <span className="font-mono text-slate-600">{acc.phone}</span>
+                            {acc.phone && (
+                              <div className="text-[11px] font-mono font-semibold text-slate-800 truncate">
+                                {acc.phone}
                               </div>
                             )}
-                            {(acc.address || acc.city) && (
+                            {acc.contact_person && (
                               <div className="text-[10px] text-slate-500 truncate">
-                                {acc.address}
-                                {acc.address && acc.city ? `, ${acc.city}` : acc.city}
+                                {acc.contact_person}
                               </div>
                             )}
                           </div>

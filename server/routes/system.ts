@@ -8,6 +8,7 @@ import { config } from '../config.ts';
 import { getPakistanDateISO, addDaysToIsoDate } from '../utils/pakistanTime.ts';
 import { authenticateToken, requireRole } from '../middleware/authMiddleware.ts';
 import type { AuthenticatedRequest } from '../middleware/authMiddleware.ts';
+import { ensureLocalUdharTables } from './enhancements.ts';
 import {
   getBackupDirectory,
   listBackups,
@@ -44,6 +45,7 @@ import {
 import {
   getFirebaseManualSyncStatus,
   exportBusinessTransactionsForFirebase,
+  compareBusinessTransactionsWithFirebase,
   recordFirebaseSyncResult,
   clearFirebaseSyncErrors,
   restoreBusinessTransactionsFromFirebase,
@@ -1936,9 +1938,29 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
         `SELECT COALESCE(SUM(CASE WHEN current_balance_type IN ('Debit', 'Dr') THEN current_balance ELSE 0 END), 0) AS total,
                 COUNT(CASE WHEN current_balance_type IN ('Debit', 'Dr') AND current_balance > 0 THEN 1 END) AS cnt
          FROM accounts
-         WHERE LOWER(status) = 'active' AND account_group IN ('Customer', 'Customers', 'Customer & Supplier')`
+         WHERE LOWER(status) = 'active'
+           AND COALESCE(is_system_account, 0) = 0
+           AND account_group IN ('Customer', 'Customers', 'Customer & Supplier')`
       )
       .get() as { total: number; cnt: number };
+
+    let localUdharRow: { total: number; cnt: number; active_cnt: number } = { total: 0, cnt: 0, active_cnt: 0 };
+    try {
+      ensureLocalUdharTables(db);
+      localUdharRow = db
+        .prepare(
+          `SELECT COALESCE(SUM(CASE WHEN current_balance > 0 THEN current_balance ELSE 0 END), 0) AS total,
+                  COUNT(*) AS cnt,
+                  COUNT(CASE WHEN current_balance > 0 THEN 1 END) AS active_cnt
+           FROM local_udhar_persons`
+        )
+        .get() as { total: number; cnt: number; active_cnt: number };
+    } catch {
+      localUdharRow = { total: 0, cnt: 0, active_cnt: 0 };
+    }
+    const monthlyCustomerReceivable = Number((receivablesRow?.total || 0).toFixed(2));
+    const localUdharReceivable = Number((localUdharRow?.total || 0).toFixed(2));
+    const grandTotalReceivable = Number((monthlyCustomerReceivable + localUdharReceivable).toFixed(2));
 
     const payablesRow = db
       .prepare(
@@ -2693,8 +2715,13 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
         monthlyPurchasesCount: Number(monthlyPurchasesRow?.cnt || 0),
         periodSalesReturns,
         periodSalesReturnsCount,
-        totalReceivables: Number((receivablesRow?.total || 0).toFixed(2)),
+        totalReceivables: monthlyCustomerReceivable,
+        monthlyCustomerReceivable,
         receivablesCustomerCount: Number(receivablesRow?.cnt || 0),
+        localUdharReceivable,
+        localUdharPersonsCount: Number(localUdharRow?.cnt || 0),
+        localUdharActiveCount: Number(localUdharRow?.active_cnt || 0),
+        grandTotalReceivable,
         totalPayables: Number((payablesRow?.total || 0).toFixed(2)),
         payablesSupplierCount: Number(payablesRow?.cnt || 0),
         cashInHand: Number((cashRow?.total || 0).toFixed(2)),
@@ -3560,11 +3587,12 @@ systemRouter.get(
 /**
  * GET /api/system/firebase-sync/export
  * Exports strictly business transactions from Local SQLite into checksum-verified batches
- * ready for manual upload to Firebase Firestore.
+ * ready for manual upload to Firebase Firestore (Super Admin ONLY).
  */
 systemRouter.get(
   '/firebase-sync/export',
   authenticateToken,
+  requireRole(['Super Admin']),
   (_req: AuthenticatedRequest, res: Response) => {
     try {
       const exported = exportBusinessTransactionsForFirebase();
@@ -3583,12 +3611,38 @@ systemRouter.get(
 );
 
 /**
+ * POST /api/system/firebase-sync/compare
+ * Compares existing Firebase batches against Local SQLite BEFORE uploading so newer/missing
+ * cloud records cannot be overwritten by an empty or older local snapshot (Super Admin ONLY).
+ */
+systemRouter.post(
+  '/firebase-sync/compare',
+  authenticateToken,
+  requireRole(['Super Admin']),
+  (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const batches = Array.isArray(req.body?.batches) ? req.body.batches : [];
+      const comparison = compareBusinessTransactionsWithFirebase({ batches });
+      return res.json(comparison);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(400).json({
+        success: false,
+        safeToUpload: false,
+        error: `Failed to compare local vs cloud records: ${msg}`,
+      });
+    }
+  }
+);
+
+/**
  * POST /api/system/firebase-sync/record-result
- * Records the outcome (Successful or Failed) of a manual Firebase upload or restore operation.
+ * Records the outcome (Successful or Failed) of a manual Firebase upload or restore operation (Super Admin ONLY).
  */
 systemRouter.post(
   '/firebase-sync/record-result',
   authenticateToken,
+  requireRole(['Super Admin']),
   (req: AuthenticatedRequest, res: Response) => {
     try {
       const body = req.body || {};
@@ -3626,11 +3680,12 @@ systemRouter.post(
 
 /**
  * POST /api/system/firebase-sync/clear-errors
- * Clears logged Firebase sync errors.
+ * Clears logged Firebase sync errors (Super Admin ONLY).
  */
 systemRouter.post(
   '/firebase-sync/clear-errors',
   authenticateToken,
+  requireRole(['Super Admin']),
   (req: AuthenticatedRequest, res: Response) => {
     if (!canAdministerSystem(req)) {
       return res.status(403).json({
@@ -3659,11 +3714,12 @@ systemRouter.post(
  * POST /api/system/firebase-sync/restore
  * Creates an automatic local SQLite safety backup and atomically restores downloaded
  * Firebase business transaction batches into Local SQLite without duplicating records
- * or overwriting newer local transactions.
+ * or overwriting newer local transactions (Super Admin ONLY).
  */
 systemRouter.post(
   '/firebase-sync/restore',
   authenticateToken,
+  requireRole(['Super Admin']),
   (req: AuthenticatedRequest, res: Response) => {
     try {
       const batches = Array.isArray(req.body?.batches) ? req.body.batches : [];

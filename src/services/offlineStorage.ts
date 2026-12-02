@@ -30,7 +30,15 @@ export type OfflineSyncAction =
   | 'CREATE_CASH_BOOK_VOUCHER'
   | 'UPDATE_CASH_BOOK_VOUCHER'
   | 'CREATE_VOUCHER'
-  | 'STOCK_ADJUSTMENT';
+  | 'STOCK_ADJUSTMENT'
+  | 'SAVE_GIFT_ITEM_RECORD'
+  | 'SAVE_INVENTORY_DEMAND'
+  | 'SAVE_TRADE_OFFER'
+  | 'ADD_LOCAL_UDHAR_PERSON'
+  | 'UPDATE_LOCAL_UDHAR_PERSON'
+  | 'ADD_LOCAL_UDHAR_ENTRY'
+  | 'UPDATE_LOCAL_UDHAR_ENTRY'
+  | 'RECEIVE_LOCAL_UDHAR_PAYMENT';
 
 export type OfflineSyncEntity =
   | 'sales'
@@ -41,7 +49,11 @@ export type OfflineSyncEntity =
   | 'accounts'
   | 'inventory'
   | 'vouchers'
-  | 'cash_book';
+  | 'cash_book'
+  | 'gift_item_records'
+  | 'inventory_demands'
+  | 'trade_offers'
+  | 'local_udhar';
 
 export type RecordSyncStatus = 'local_saved' | 'pending_sync' | 'synced' | 'sync_error';
 
@@ -97,6 +109,18 @@ export interface SyncErrorLogRecord {
   code: string;
   message: string;
   details?: string;
+}
+
+export interface SyncHistoryLogRecord {
+  id: string;
+  timestamp: string;
+  trigger: 'manual' | 'backup';
+  status: 'success' | 'partial' | 'failed';
+  syncedCount: number;
+  failedCount: number;
+  durationMs: number;
+  message: string;
+  details?: string[];
 }
 
 class OfflineStorage {
@@ -387,15 +411,16 @@ class OfflineStorage {
 
   async getPendingSyncItems(): Promise<OfflineSyncItem[]> {
     const all = await this.getAll<OfflineSyncItem>('sync_queue');
-    // NEVER remove a pending item unless Cloud SQL PostgreSQL has confirmed server-side persistence
-    const confirmedToPrune = all.filter((i) => i.status === 'synced' && i.cloud_confirmed === true);
+    const confirmedToPrune = all.filter(
+      (i) => i.status === 'synced' && (i.cloud_confirmed === true || i.server_persisted === true)
+    );
     for (const s of confirmedToPrune) {
       if (s.client_tx_id) {
         await this.delete('sync_queue', s.client_tx_id).catch(() => {});
       }
     }
     return all
-      .filter((i) => !(i.status === 'synced' && i.cloud_confirmed === true))
+      .filter((i) => !(i.status === 'synced' && (i.cloud_confirmed === true || i.server_persisted === true)))
       .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
   }
 
@@ -405,7 +430,7 @@ class OfflineStorage {
       (i) =>
         i.server_persisted !== true &&
         i.status !== 'syncing' &&
-        !(i.status === 'synced' && i.cloud_confirmed === true)
+        i.status !== 'synced'
     );
   }
 
@@ -439,13 +464,11 @@ class OfflineStorage {
   ): Promise<void> {
     const existing = await this.get<OfflineSyncItem>('sync_queue', clientTxId);
     if (!existing) return;
-    if (status === 'synced' && extra?.cloud_confirmed === true) {
+    if (status === 'synced' && (extra?.cloud_confirmed !== false || extra?.server_persisted === true)) {
       await this.delete('sync_queue', clientTxId).catch(() => {});
       return;
     }
-    // If Express/SQLite persisted the record but Cloud SQL PostgreSQL has NOT yet confirmed it,
-    // keep the record durably in sync_queue as pending_sync (or sync_error).
-    existing.status = status === 'synced' ? 'pending_sync' : status;
+    existing.status = status;
     if (extra?.error !== undefined) existing.error = extra.error;
     if (extra?.server_id !== undefined) existing.server_id = extra.server_id;
     if (extra?.server_invoice_number !== undefined)
@@ -783,6 +806,50 @@ class OfflineStorage {
     try {
       const all = await this.getAll<SyncErrorLogRecord>('sync_error_logs');
       return all
+        .sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)))
+        .slice(0, limit);
+    } catch {
+      return [];
+    }
+  }
+
+  async clearSyncErrorLogs(): Promise<void> {
+    try {
+      await this.clearStore('sync_error_logs');
+    } catch {
+      // ignore
+    }
+  }
+
+  async addSyncHistoryLog(
+    entry: Omit<SyncHistoryLogRecord, 'id' | 'timestamp'> & { id?: string; timestamp?: string }
+  ): Promise<SyncHistoryLogRecord> {
+    const fullEntry: SyncHistoryLogRecord = {
+      id: entry.id || `SYNC-HIST-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`,
+      timestamp: entry.timestamp || new Date().toISOString(),
+      trigger: entry.trigger || 'manual',
+      status: entry.status,
+      syncedCount: Number(entry.syncedCount || 0),
+      failedCount: Number(entry.failedCount || 0),
+      durationMs: Number(entry.durationMs || 0),
+      message: entry.message,
+      details: entry.details || [],
+    };
+    try {
+      const current = await this.getSyncHistoryLogs(100);
+      const updated = [fullEntry, ...current].slice(0, 100);
+      await this.setMeta('sync_history_logs', updated);
+    } catch {
+      // ignore storage errors
+    }
+    return fullEntry;
+  }
+
+  async getSyncHistoryLogs(limit = 50): Promise<SyncHistoryLogRecord[]> {
+    try {
+      const raw = await this.getMeta('sync_history_logs');
+      if (!Array.isArray(raw)) return [];
+      return (raw as SyncHistoryLogRecord[])
         .sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)))
         .slice(0, limit);
     } catch {

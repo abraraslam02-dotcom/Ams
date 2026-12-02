@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import type Database from 'better-sqlite3';
 import { getDatabase } from '../db/connection.ts';
 import type { AuthenticatedRequest } from '../middleware/authMiddleware.ts';
+import { allocateNextAccountCode } from '../utils/accountCodeGenerator.ts';
 
 export const payrollRouter = Router();
 
@@ -217,19 +218,31 @@ function createCashBookPaymentEntry(
     const maxVoucherRow = db
       .prepare('SELECT COALESCE(MAX(sequence_number), 0) as max_seq FROM cash_book_vouchers')
       .get() as { max_seq: number } | undefined;
-    const seqRow = db
+    const seqMainRow = db
       .prepare("SELECT last_sequence FROM cash_book_sequences WHERE sequence_key = 'CASH_BOOK_MAIN'")
       .get() as { last_sequence: number } | undefined;
-    const currentHigh = Math.max(Number(maxVoucherRow?.max_seq || 0), Number(seqRow?.last_sequence || 0));
+    const seqContRow = db
+      .prepare("SELECT last_sequence FROM cash_book_sequences WHERE sequence_key = 'voucher_continuous'")
+      .get() as { last_sequence: number } | undefined;
+    const currentHigh = Math.max(
+      Number(maxVoucherRow?.max_seq || 0),
+      Number(seqMainRow?.last_sequence || 0),
+      Number(seqContRow?.last_sequence || 0)
+    );
     const nextSeq = currentHigh + 1;
 
-    if (!seqRow) {
+    if (!seqMainRow) {
       db.prepare(
         "INSERT INTO cash_book_sequences (sequence_key, last_sequence, updated_at) VALUES ('CASH_BOOK_MAIN', ?, CURRENT_TIMESTAMP)"
       ).run(nextSeq);
     } else {
       db.prepare(
         "UPDATE cash_book_sequences SET last_sequence = ?, updated_at = CURRENT_TIMESTAMP WHERE sequence_key = 'CASH_BOOK_MAIN'"
+      ).run(nextSeq);
+    }
+    if (seqContRow) {
+      db.prepare(
+        "UPDATE cash_book_sequences SET last_sequence = MAX(last_sequence, ?), updated_at = CURRENT_TIMESTAMP WHERE sequence_key = 'voucher_continuous'"
       ).run(nextSeq);
     }
 
@@ -307,6 +320,217 @@ function appendEmployeeLedgerEntry(
     params.journalEntryId ?? null,
     params.createdBy
   );
+}
+
+function recalculateEmployeeLedgerRunningBalances(db: Database.Database, employeeId: number): number {
+  const rows = db
+    .prepare(`
+      SELECT id, debit_amount, credit_amount
+      FROM employee_financial_ledger
+      WHERE employee_id = ?
+      ORDER BY
+        CASE WHEN transaction_type = 'Opening_Balance' THEN 0 ELSE 1 END ASC,
+        transaction_date ASC,
+        id ASC
+    `)
+    .all(employeeId) as Array<{ id: number; debit_amount: number; credit_amount: number }>;
+
+  let running = 0;
+  const updStmt = db.prepare('UPDATE employee_financial_ledger SET running_balance = ? WHERE id = ?');
+  for (const r of rows) {
+    running = round2(running + (Number(r.credit_amount) || 0) - (Number(r.debit_amount) || 0));
+    updStmt.run(running, r.id);
+  }
+  return running;
+}
+
+function isEmployeeAccountDedicated(db: Database.Database, accountId: number, employeeId: number): boolean {
+  if (!accountId || accountId <= 0) return false;
+  const acc = db
+    .prepare('SELECT id, account_code, is_system_account FROM accounts WHERE id = ?')
+    .get(accountId) as { id: number; account_code: string; is_system_account: number } | undefined;
+  if (!acc) return false;
+  if (Number(acc.is_system_account) === 1 || acc.account_code === 'LIA-2030') return false;
+  const other = db
+    .prepare('SELECT id FROM employees WHERE linked_account_id = ? AND id != ? LIMIT 1')
+    .get(accountId, employeeId) as { id: number } | undefined;
+  return !other;
+}
+
+function syncEmployeeOpeningBalanceLedger(
+  db: Database.Database,
+  employeeId: number,
+  openingBalance: number,
+  openingBalanceType: 'Credit' | 'Debit',
+  actorUsername: string
+): void {
+  const emp = db
+    .prepare('SELECT id, employee_code, full_name, joining_date, linked_account_id FROM employees WHERE id = ?')
+    .get(employeeId) as
+    | { id: number; employee_code: string; full_name: string; joining_date: string; linked_account_id: number | null }
+    | undefined;
+  if (!emp) return;
+
+  const cleanBal = round2(Math.max(0, Number(openingBalance) || 0));
+  const balType: 'Credit' | 'Debit' = openingBalanceType === 'Debit' ? 'Debit' : 'Credit';
+  const refCode = `OB-${emp.employee_code}`;
+  const existingOb = db
+    .prepare("SELECT id FROM employee_financial_ledger WHERE employee_id = ? AND transaction_type = 'Opening_Balance' LIMIT 1")
+    .get(employeeId) as { id: number } | undefined;
+
+  if (cleanBal > 0) {
+    const creditAmt = balType === 'Credit' ? cleanBal : 0;
+    const debitAmt = balType === 'Debit' ? cleanBal : 0;
+    const desc =
+      balType === 'Credit'
+        ? `Opening Salary Due Payable to ${emp.full_name} (${emp.employee_code})`
+        : `Opening Advance Recoverable from ${emp.full_name} (${emp.employee_code})`;
+    const obDate = String(emp.joining_date || getPakistanDateISO()).trim();
+
+    if (existingOb) {
+      db.prepare(`
+        UPDATE employee_financial_ledger
+        SET transaction_date = ?, reference_code = ?, description = ?,
+            debit_amount = ?, credit_amount = ?, created_by = ?
+        WHERE id = ?
+      `).run(obDate, refCode, desc, debitAmt, creditAmt, actorUsername, existingOb.id);
+    } else {
+      db.prepare(`
+        INSERT INTO employee_financial_ledger (
+          employee_id, transaction_date, transaction_type, reference_code, reference_id,
+          description, debit_amount, credit_amount, running_balance, journal_entry_id, created_by
+        ) VALUES (?, ?, 'Opening_Balance', ?, NULL, ?, ?, ?, 0.0, NULL, ?)
+      `).run(employeeId, obDate, refCode, desc, debitAmt, creditAmt, actorUsername);
+    }
+  } else if (existingOb) {
+    db.prepare("DELETE FROM employee_financial_ledger WHERE employee_id = ? AND transaction_type = 'Opening_Balance'").run(
+      employeeId
+    );
+  }
+
+  recalculateEmployeeLedgerRunningBalances(db, employeeId);
+
+  const linkedAccId = Number(emp.linked_account_id || 0);
+  if (linkedAccId > 0 && isEmployeeAccountDedicated(db, linkedAccId, employeeId)) {
+    db.prepare(`
+      UPDATE accounts
+      SET opening_balance = ?, opening_balance_type = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(cleanBal, balType, linkedAccId);
+    recalculateAccountBalance(db, linkedAccId);
+  }
+}
+
+function ensureOrLinkEmployeeAccount(
+  db: Database.Database,
+  employeeId: number,
+  options: { mode: 'auto' | 'existing' | 'none' | 'keep'; existingAccountId?: number }
+): { id: number | null; code: string; name: string } {
+  const emp = db
+    .prepare(
+      'SELECT id, employee_code, full_name, phone, address, opening_balance, opening_balance_type, linked_account_id, linked_account_code, linked_account_name FROM employees WHERE id = ?'
+    )
+    .get(employeeId) as Record<string, any> | undefined;
+  if (!emp) {
+    throw new Error('Employee not found.');
+  }
+
+  const mode = options.mode || 'keep';
+  if (mode === 'keep') {
+    return {
+      id: emp.linked_account_id ? Number(emp.linked_account_id) : null,
+      code: String(emp.linked_account_code || ''),
+      name: String(emp.linked_account_name || ''),
+    };
+  }
+
+  if (mode === 'none') {
+    db.prepare(`
+      UPDATE employees
+      SET linked_account_id = NULL, linked_account_code = '', linked_account_name = '', updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(employeeId);
+    return { id: null, code: '', name: '' };
+  }
+
+  if (mode === 'existing') {
+    const accId = Number(options.existingAccountId || 0);
+    if (!accId) {
+      throw new Error('Please select an account to link to this employee.');
+    }
+    const acc = db
+      .prepare('SELECT id, account_code, account_name, opening_balance FROM accounts WHERE id = ?')
+      .get(accId) as { id: number; account_code: string; account_name: string; opening_balance: number } | undefined;
+    if (!acc) {
+      throw new Error('Selected Chart of Accounts head was not found.');
+    }
+    db.prepare(`
+      UPDATE employees
+      SET linked_account_id = ?, linked_account_code = ?, linked_account_name = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(acc.id, acc.account_code, acc.account_name, employeeId);
+
+    const openBal = round2(Math.max(0, Number(emp.opening_balance) || 0));
+    const openType: 'Credit' | 'Debit' = emp.opening_balance_type === 'Debit' ? 'Debit' : 'Credit';
+    if (openBal > 0 && Number(acc.opening_balance || 0) === 0 && isEmployeeAccountDedicated(db, acc.id, employeeId)) {
+      db.prepare(`
+        UPDATE accounts
+        SET opening_balance = ?, opening_balance_type = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(openBal, openType, acc.id);
+      recalculateAccountBalance(db, acc.id);
+    }
+
+    return { id: acc.id, code: acc.account_code, name: acc.account_name };
+  }
+
+  // mode === 'auto': reuse existing dedicated account if already linked, else create a new Liability sub-account under LIA-2030
+  const curLinkedId = Number(emp.linked_account_id || 0);
+  if (curLinkedId > 0 && isEmployeeAccountDedicated(db, curLinkedId, employeeId)) {
+    return {
+      id: curLinkedId,
+      code: String(emp.linked_account_code || ''),
+      name: String(emp.linked_account_name || ''),
+    };
+  }
+
+  const sysAccounts = ensurePayrollSystemAccounts(db);
+  const alloc = allocateNextAccountCode(db, 'Liabilities', 'FINANCIAL ACCOUNTS');
+  const accountName = `${String(emp.full_name || '').trim()} (${emp.employee_code}) - Salary Payable`;
+  const openBal = round2(Math.max(0, Number(emp.opening_balance) || 0));
+  const openType: 'Credit' | 'Debit' = emp.opening_balance_type === 'Debit' ? 'Debit' : 'Credit';
+
+  const insAcc = db
+    .prepare(`
+      INSERT INTO accounts (
+        account_code, account_name, main_group, account_group, account_type, financial_category,
+        parent_account_id, opening_balance, opening_balance_type, current_balance, current_balance_type,
+        phone, address, filer_status, status, is_system_account, notes
+      ) VALUES (?, ?, 'FINANCIAL ACCOUNTS', 'Liabilities', 'Liability', 'Liabilities', ?, ?, ?, ?, ?, ?, ?, 'Filer', 'Active', 0, ?)
+    `)
+    .run(
+      alloc.nextCode,
+      accountName,
+      sysAccounts.salaryPayableAcc.id,
+      openBal,
+      openType,
+      openBal,
+      openType,
+      String(emp.phone || ''),
+      String(emp.address || ''),
+      `Dedicated staff payable sub-account for ${emp.full_name} (${emp.employee_code}) under ${sysAccounts.salaryPayableAcc.account_code}`
+    );
+
+  const newAccId = Number(insAcc.lastInsertRowid);
+  recalculateAccountBalance(db, newAccId);
+
+  db.prepare(`
+    UPDATE employees
+    SET linked_account_id = ?, linked_account_code = ?, linked_account_name = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(newAccId, alloc.nextCode, accountName, employeeId);
+
+  return { id: newAccId, code: alloc.nextCode, name: accountName };
 }
 
 function logPayrollAudit(
@@ -827,6 +1051,15 @@ payrollRouter.get('/dashboard', (req: Request, res: Response) => {
       `)
       .all();
 
+    const empLedgerTotals = db
+      .prepare(`
+        SELECT
+          COALESCE(SUM(CASE WHEN e.opening_balance_type = 'Credit' THEN e.opening_balance ELSE -e.opening_balance END), 0) as total_employee_opening_due,
+          COALESCE((SELECT SUM(credit_amount - debit_amount) FROM employee_financial_ledger), 0) as total_net_employee_payable
+        FROM employees e
+      `)
+      .get() as { total_employee_opening_due: number; total_net_employee_payable: number } | undefined;
+
     return res.json({
       success: true,
       data: {
@@ -854,6 +1087,8 @@ payrollRouter.get('/dashboard', (req: Request, res: Response) => {
           remaining_salary_payable: round2(Number(allTimePayable?.remaining_salary_payable || 0)),
           outstanding_advances: round2(Number(advancesLoansStats?.outstanding_advances || 0)),
           outstanding_loans: round2(Number(advancesLoansStats?.outstanding_loans || 0)),
+          total_employee_opening_due: round2(Number(empLedgerTotals?.total_employee_opening_due || 0)),
+          total_net_employee_payable: round2(Number(empLedgerTotals?.total_net_employee_payable || 0)),
         },
         departments,
         financial_accounts: financialAccounts,
@@ -884,6 +1119,48 @@ payrollRouter.get('/employees/next-code', (_req: Request, res: Response) => {
   }
 });
 
+payrollRouter.get('/employees/linkable-accounts', (_req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensurePayrollSystemAccounts(db);
+    const rows = db
+      .prepare(`
+        SELECT
+          a.id,
+          a.account_code,
+          a.account_name,
+          a.main_group,
+          a.account_group,
+          a.account_type,
+          a.financial_category,
+          a.opening_balance,
+          a.opening_balance_type,
+          a.current_balance,
+          a.current_balance_type,
+          a.is_system_account
+        FROM accounts a
+        WHERE a.status = 'Active'
+          AND a.account_group NOT IN ('Customer', 'Supplier', 'Customer & Supplier', 'Cash in Hand', 'Bank', 'Cash', 'Banks')
+        ORDER BY
+          CASE
+            WHEN a.account_code = 'LIA-2030' THEN 0
+            WHEN a.account_group = 'Liabilities' THEN 1
+            WHEN a.account_group = 'Salaries' OR a.account_code = 'EXP-5030' THEN 2
+            ELSE 3
+          END,
+          a.account_name ASC
+      `)
+      .all();
+
+    return res.json({ success: true, data: rows });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed to fetch linkable accounts',
+    });
+  }
+});
+
 payrollRouter.get('/employees', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
@@ -894,6 +1171,14 @@ payrollRouter.get('/employees', (req: Request, res: Response) => {
     let sql = `
       SELECT
         e.*,
+        la.account_code as account_master_code,
+        la.account_name as account_master_name,
+        COALESCE(la.current_balance, 0) as linked_account_current_balance,
+        COALESCE(la.current_balance_type, 'Credit') as linked_account_balance_type,
+        COALESCE((
+          SELECT SUM(credit_amount - debit_amount) FROM employee_financial_ledger efl
+          WHERE efl.employee_id = e.id
+        ), 0) as ledger_balance,
         COALESCE(s.house_allowance, 0) as house_allowance,
         COALESCE(s.house_allowance_type, 'Fixed') as house_allowance_type,
         COALESCE(s.medical_allowance, 0) as medical_allowance,
@@ -922,6 +1207,7 @@ payrollRouter.get('/employees', (req: Request, res: Response) => {
           WHERE pr.employee_id = e.id AND pr.status = 'Finalized'
         ), 0) as unpaid_salary_balance
       FROM employees e
+      LEFT JOIN accounts la ON la.id = e.linked_account_id
       LEFT JOIN employee_salary_structures s ON s.employee_id = e.id
       WHERE 1=1
     `;
@@ -943,10 +1229,12 @@ payrollRouter.get('/employees', (req: Request, res: Response) => {
         e.phone LIKE ? OR
         e.cnic LIKE ? OR
         e.designation LIKE ? OR
-        e.department LIKE ?
+        e.department LIKE ? OR
+        e.linked_account_code LIKE ? OR
+        e.linked_account_name LIKE ?
       )`;
       const like = `%${search}%`;
-      params.push(like, like, like, like, like, like, like);
+      params.push(like, like, like, like, like, like, like, like, like);
     }
 
     sql += ` ORDER BY e.id ASC`;
@@ -982,6 +1270,12 @@ payrollRouter.post('/employees', (req: Request, res: Response) => {
 
     const joiningDate = String(body.joining_date || getPakistanDateISO()).trim();
     const basicSalary = round2(Number(body.basic_salary) || 0);
+    const openingBalance = round2(Math.max(0, Number(body.opening_balance) || 0));
+    const openingBalanceType: 'Credit' | 'Debit' = body.opening_balance_type === 'Debit' ? 'Debit' : 'Credit';
+    const accountMode: 'auto' | 'existing' | 'none' = ['auto', 'existing', 'none'].includes(body.account_mode)
+      ? body.account_mode
+      : 'auto';
+    const existingAccountId = Number(body.linked_account_id) || 0;
     const paymentMethod = ['Cash', 'Bank', 'Cheque', 'Online'].includes(body.payment_method)
       ? body.payment_method
       : 'Cash';
@@ -996,10 +1290,11 @@ payrollRouter.post('/employees', (req: Request, res: Response) => {
             employee_code, full_name, father_name, photo_url, cnic, phone,
             emergency_contact_name, emergency_contact_phone, address,
             department, designation, joining_date, leaving_date, employment_status,
-            basic_salary, payment_method, bank_name, bank_account_title, bank_account_number,
+            basic_salary, opening_balance, opening_balance_type,
+            payment_method, bank_name, bank_account_title, bank_account_number,
             annual_casual_leave_quota, annual_sick_leave_quota, annual_earned_leave_quota,
             remarks, created_by
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           employeeCode,
@@ -1017,6 +1312,8 @@ payrollRouter.post('/employees', (req: Request, res: Response) => {
           String(body.leaving_date || '').trim(),
           employmentStatus,
           basicSalary,
+          openingBalance,
+          openingBalanceType,
           paymentMethod,
           String(body.bank_name || '').trim(),
           String(body.bank_account_title || '').trim(),
@@ -1061,6 +1358,13 @@ payrollRouter.post('/employees', (req: Request, res: Response) => {
         actor.username
       );
 
+      const linkedAcc = ensureOrLinkEmployeeAccount(db, employeeId, {
+        mode: accountMode,
+        existingAccountId,
+      });
+
+      syncEmployeeOpeningBalanceLedger(db, employeeId, openingBalance, openingBalanceType, actor.username);
+
       logPayrollAudit(db, {
         action: 'EMPLOYEE_CREATED',
         moduleSection: 'Employees',
@@ -1068,7 +1372,14 @@ payrollRouter.post('/employees', (req: Request, res: Response) => {
         employeeId,
         performedBy: actor.username,
         performedByRole: actor.role,
-        details: { employee_code: employeeCode, full_name: fullName, basic_salary: basicSalary },
+        details: {
+          employee_code: employeeCode,
+          full_name: fullName,
+          basic_salary: basicSalary,
+          opening_balance: openingBalance,
+          opening_balance_type: openingBalanceType,
+          linked_account_code: linkedAcc.code,
+        },
       });
 
       return db.prepare('SELECT * FROM employees WHERE id = ?').get(employeeId);
@@ -1108,6 +1419,25 @@ payrollRouter.put('/employees/:id', (req: Request, res: Response) => {
 
     const basicSalary =
       body.basic_salary !== undefined ? round2(Number(body.basic_salary) || 0) : Number(existing.basic_salary);
+    const openingBalance =
+      body.opening_balance !== undefined
+        ? round2(Math.max(0, Number(body.opening_balance) || 0))
+        : round2(Math.max(0, Number(existing.opening_balance) || 0));
+    const openingBalanceType: 'Credit' | 'Debit' =
+      body.opening_balance_type !== undefined
+        ? body.opening_balance_type === 'Debit'
+          ? 'Debit'
+          : 'Credit'
+        : existing.opening_balance_type === 'Debit'
+        ? 'Debit'
+        : 'Credit';
+    const accountMode: 'auto' | 'existing' | 'none' | 'keep' = ['auto', 'existing', 'none', 'keep'].includes(
+      body.account_mode
+    )
+      ? body.account_mode
+      : 'keep';
+    const existingAccountId = Number(body.linked_account_id) || 0;
+
     const paymentMethod = ['Cash', 'Bank', 'Cheque', 'Online'].includes(body.payment_method)
       ? body.payment_method
       : existing.payment_method;
@@ -1135,6 +1465,8 @@ payrollRouter.put('/employees/:id', (req: Request, res: Response) => {
           leaving_date = ?,
           employment_status = ?,
           basic_salary = ?,
+          opening_balance = ?,
+          opening_balance_type = ?,
           payment_method = ?,
           bank_name = ?,
           bank_account_title = ?,
@@ -1160,6 +1492,8 @@ payrollRouter.put('/employees/:id', (req: Request, res: Response) => {
         String(body.leaving_date ?? existing.leaving_date ?? '').trim(),
         employmentStatus,
         basicSalary,
+        openingBalance,
+        openingBalanceType,
         paymentMethod,
         String(body.bank_name ?? existing.bank_name ?? '').trim(),
         String(body.bank_account_title ?? existing.bank_account_title ?? '').trim(),
@@ -1177,6 +1511,13 @@ payrollRouter.put('/employees/:id', (req: Request, res: Response) => {
         WHERE employee_id = ?
       `).run(basicSalary, actor.username, employeeId);
 
+      const linkedAcc = ensureOrLinkEmployeeAccount(db, employeeId, {
+        mode: accountMode,
+        existingAccountId,
+      });
+
+      syncEmployeeOpeningBalanceLedger(db, employeeId, openingBalance, openingBalanceType, actor.username);
+
       logPayrollAudit(db, {
         action: 'EMPLOYEE_UPDATED',
         moduleSection: 'Employees',
@@ -1184,7 +1525,14 @@ payrollRouter.put('/employees/:id', (req: Request, res: Response) => {
         employeeId,
         performedBy: actor.username,
         performedByRole: actor.role,
-        details: { full_name: fullName, basic_salary: basicSalary, employment_status: employmentStatus },
+        details: {
+          full_name: fullName,
+          basic_salary: basicSalary,
+          employment_status: employmentStatus,
+          opening_balance: openingBalance,
+          opening_balance_type: openingBalanceType,
+          linked_account_code: linkedAcc.code,
+        },
       });
 
       return db.prepare('SELECT * FROM employees WHERE id = ?').get(employeeId);
@@ -1199,6 +1547,260 @@ payrollRouter.put('/employees/:id', (req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       error: err instanceof Error ? err.message : 'Failed to update employee',
+    });
+  }
+});
+
+payrollRouter.post('/employees/:id/set-account', (req: Request, res: Response) => {
+  try {
+    if (!hasPayrollActionPermission(req, 'payroll_employees', 'edit')) {
+      return res.status(403).json({ success: false, error: 'Not authorized to set employee accounts.' });
+    }
+    const db = getDatabase();
+    const actor = getActor(req);
+    const employeeId = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM employees WHERE id = ?').get(employeeId) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Employee not found.' });
+    }
+
+    const body = req.body || {};
+    const accountMode: 'auto' | 'existing' | 'none' = ['auto', 'existing', 'none'].includes(body.account_mode)
+      ? body.account_mode
+      : 'auto';
+    const existingAccountId = Number(body.linked_account_id) || 0;
+    const hasOpeningUpdate = body.opening_balance !== undefined;
+    const openingBalance = hasOpeningUpdate
+      ? round2(Math.max(0, Number(body.opening_balance) || 0))
+      : round2(Math.max(0, Number(existing.opening_balance) || 0));
+    const openingBalanceType: 'Credit' | 'Debit' =
+      body.opening_balance_type !== undefined
+        ? body.opening_balance_type === 'Debit'
+          ? 'Debit'
+          : 'Credit'
+        : existing.opening_balance_type === 'Debit'
+        ? 'Debit'
+        : 'Credit';
+
+    const result = db.transaction(() => {
+      if (hasOpeningUpdate || body.opening_balance_type !== undefined) {
+        db.prepare(`
+          UPDATE employees
+          SET opening_balance = ?, opening_balance_type = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(openingBalance, openingBalanceType, employeeId);
+      }
+
+      const linkedAcc = ensureOrLinkEmployeeAccount(db, employeeId, {
+        mode: accountMode,
+        existingAccountId,
+      });
+
+      syncEmployeeOpeningBalanceLedger(db, employeeId, openingBalance, openingBalanceType, actor.username);
+
+      logPayrollAudit(db, {
+        action: 'EMPLOYEE_ACCOUNT_SET',
+        moduleSection: 'Employees',
+        recordReference: existing.employee_code,
+        employeeId,
+        performedBy: actor.username,
+        performedByRole: actor.role,
+        details: {
+          account_mode: accountMode,
+          linked_account_id: linkedAcc.id,
+          linked_account_code: linkedAcc.code,
+          linked_account_name: linkedAcc.name,
+          opening_balance: openingBalance,
+          opening_balance_type: openingBalanceType,
+        },
+      });
+
+      return {
+        employee: db.prepare('SELECT * FROM employees WHERE id = ?').get(employeeId),
+        linked_account: linkedAcc,
+      };
+    })();
+
+    return res.json({
+      success: true,
+      message: result.linked_account.code
+        ? `Account ${result.linked_account.code} (${result.linked_account.name}) linked & opening balance saved.`
+        : 'Opening balance updated and account unlinked.',
+      data: result,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed to set employee account',
+    });
+  }
+});
+
+payrollRouter.post('/employees/:id/pay-due', (req: Request, res: Response) => {
+  try {
+    if (!hasPayrollActionPermission(req, 'payroll_payments', 'create')) {
+      return res.status(403).json({ success: false, error: 'Not authorized to pay employee dues.' });
+    }
+    const db = getDatabase();
+    const actor = getActor(req);
+    const employeeId = Number(req.params.id);
+    const body = req.body || {};
+
+    const employee = db.prepare('SELECT * FROM employees WHERE id = ?').get(employeeId) as Record<string, any> | undefined;
+    if (!employee) {
+      return res.status(404).json({ success: false, error: 'Employee not found.' });
+    }
+
+    const paymentAmount = round2(Number(body.payment_amount) || 0);
+    if (paymentAmount <= 0) {
+      return res.status(400).json({ success: false, error: 'Payment amount must be greater than zero.' });
+    }
+
+    const paymentDate = String(body.payment_date || getPakistanDateISO()).trim();
+    const paymentMode = ['Cash', 'Bank', 'Cheque', 'Online', 'Other'].includes(body.payment_mode)
+      ? body.payment_mode
+      : 'Cash';
+    const financialAccountId = Number(body.financial_account_id) || 0;
+    const referenceNumber = String(body.reference_number || '').trim();
+    const remarks = String(body.remarks || '').trim();
+
+    let cashBankAcc = db
+      .prepare('SELECT id, account_code, account_name FROM accounts WHERE id = ?')
+      .get(financialAccountId) as { id: number; account_code: string; account_name: string } | undefined;
+
+    if (!cashBankAcc) {
+      const defaultCode = paymentMode === 'Cash' ? 'FIN-1010' : 'FIN-1021';
+      cashBankAcc = db
+        .prepare('SELECT id, account_code, account_name FROM accounts WHERE account_code = ?')
+        .get(defaultCode) as { id: number; account_code: string; account_name: string } | undefined;
+    }
+    if (!cashBankAcc) {
+      return res.status(400).json({ success: false, error: 'Valid Cash or Bank financial account is required.' });
+    }
+
+    const saved = db.transaction(() => {
+      const sysAccounts = ensurePayrollSystemAccounts(db);
+
+      let targetLiabilityAcc: { id: number; account_code: string; account_name: string } | undefined;
+      if (Number(employee.linked_account_id) > 0) {
+        targetLiabilityAcc = db
+          .prepare('SELECT id, account_code, account_name FROM accounts WHERE id = ?')
+          .get(Number(employee.linked_account_id)) as
+          | { id: number; account_code: string; account_name: string }
+          | undefined;
+      }
+      if (!targetLiabilityAcc) {
+        targetLiabilityAcc = sysAccounts.salaryPayableAcc;
+      }
+
+      const seqCountRow = db
+        .prepare("SELECT COUNT(*) as cnt FROM employee_financial_ledger WHERE transaction_type = 'Direct_Due_Payment'")
+        .get() as { cnt: number };
+      const payDueCode = `EMP-PAY-${new Date().getFullYear()}-${String((seqCountRow?.cnt || 0) + 1).padStart(4, '0')}`;
+      const entryNumber = getNextJournalEntryNumber(db);
+      const description =
+        remarks ||
+        `Staff Due / Opening Balance Payment (${payDueCode}) to ${employee.full_name} (${employee.employee_code}) via ${cashBankAcc!.account_name}`;
+
+      const jeIns = db
+        .prepare(`
+          INSERT INTO journal_entries (
+            entry_number, entry_date, reference_type, reference_id,
+            description, total_debit, total_credit, is_balanced, status
+          ) VALUES (?, ?, 'VOUCHER', ?, ?, ?, ?, 1, 'posted')
+        `)
+        .run(entryNumber, paymentDate, employeeId, description, paymentAmount, paymentAmount);
+
+      const journalEntryId = Number(jeIns.lastInsertRowid);
+
+      const lineStmt = db.prepare(`
+        INSERT INTO journal_entry_lines (
+          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+        ) VALUES (?, ?, 'general', ?, ?, ?)
+      `);
+
+      // Debit Employee Payable / Linked Account, Credit Cash/Bank
+      lineStmt.run(
+        journalEntryId,
+        targetLiabilityAcc.id,
+        paymentAmount,
+        0,
+        `Due Payment (${payDueCode}) - ${employee.full_name} (${employee.employee_code})`
+      );
+      lineStmt.run(
+        journalEntryId,
+        cashBankAcc!.id,
+        0,
+        paymentAmount,
+        `Cash/Bank Paid (${payDueCode}) - ${employee.full_name}`
+      );
+
+      recalculateAccountBalance(db, targetLiabilityAcc.id);
+      recalculateAccountBalance(db, cashBankAcc!.id);
+
+      const cbVoucherId = createCashBookPaymentEntry(db, {
+        voucherDate: paymentDate,
+        headAccountId: targetLiabilityAcc.id,
+        headAccountCode: targetLiabilityAcc.account_code,
+        headAccountName: targetLiabilityAcc.account_name,
+        cashBankAccountId: cashBankAcc!.id,
+        cashBankAccountCode: cashBankAcc!.account_code,
+        cashBankAccountName: cashBankAcc!.account_name,
+        paymentAmount,
+        narration: description,
+        referenceNumber: referenceNumber || payDueCode,
+        journalEntryId,
+        createdBy: actor.username,
+      });
+
+      appendEmployeeLedgerEntry(db, {
+        employeeId,
+        transactionDate: paymentDate,
+        transactionType: 'Direct_Due_Payment',
+        referenceCode: payDueCode,
+        referenceId: cbVoucherId,
+        description: `${description}${cbVoucherId ? ` (Cash Book Ref)` : ''}`,
+        debitAmount: paymentAmount,
+        creditAmount: 0,
+        journalEntryId,
+        createdBy: actor.username,
+      });
+      const updatedLedgerBalance = recalculateEmployeeLedgerRunningBalances(db, employeeId);
+
+      logPayrollAudit(db, {
+        action: 'EMPLOYEE_DUE_PAID',
+        moduleSection: 'Employees',
+        recordReference: payDueCode,
+        employeeId,
+        performedBy: actor.username,
+        performedByRole: actor.role,
+        details: {
+          payment_amount: paymentAmount,
+          liability_account: targetLiabilityAcc.account_code,
+          cash_bank_account: cashBankAcc!.account_code,
+          cash_book_voucher_id: cbVoucherId,
+          journal_entry_id: journalEntryId,
+          updated_ledger_balance: updatedLedgerBalance,
+        },
+      });
+
+      return {
+        pay_due_code: payDueCode,
+        journal_entry_id: journalEntryId,
+        cash_book_voucher_id: cbVoucherId,
+        updated_ledger_balance: updatedLedgerBalance,
+      };
+    })();
+
+    return res.status(201).json({
+      success: true,
+      message: `Paid Rs ${paymentAmount.toLocaleString()} to ${employee.full_name}. Cash Book, Chart of Accounts, and Employee Ledger updated.`,
+      data: saved,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed to record employee due payment',
     });
   }
 });
@@ -1255,14 +1857,21 @@ payrollRouter.get('/employees/:id/ledger', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
     const employeeId = Number(req.params.id);
-    const employee = db.prepare('SELECT * FROM employees WHERE id = ?').get(employeeId);
+    const employee = db.prepare('SELECT * FROM employees WHERE id = ?').get(employeeId) as Record<string, any> | undefined;
     if (!employee) {
       return res.status(404).json({ success: false, error: 'Employee not found.' });
     }
 
     const ledger = db
-      .prepare('SELECT * FROM employee_financial_ledger WHERE employee_id = ? ORDER BY id ASC')
-      .all(employeeId);
+      .prepare(`
+        SELECT * FROM employee_financial_ledger
+        WHERE employee_id = ?
+        ORDER BY
+          CASE WHEN transaction_type = 'Opening_Balance' THEN 0 ELSE 1 END ASC,
+          transaction_date ASC,
+          id ASC
+      `)
+      .all(employeeId) as Array<Record<string, any>>;
     const payrolls = db
       .prepare('SELECT * FROM payroll_records WHERE employee_id = ? ORDER BY payroll_year DESC, payroll_month DESC')
       .all(employeeId);
@@ -1272,11 +1881,24 @@ payrollRouter.get('/employees/:id/ledger', (req: Request, res: Response) => {
     const advancesLoans = db
       .prepare('SELECT * FROM employee_advances_loans WHERE employee_id = ? ORDER BY disbursement_date DESC, id DESC')
       .all(employeeId);
+    const linkedAccount = employee.linked_account_id
+      ? db
+          .prepare(
+            'SELECT id, account_code, account_name, account_group, opening_balance, opening_balance_type, current_balance, current_balance_type FROM accounts WHERE id = ?'
+          )
+          .get(Number(employee.linked_account_id))
+      : null;
+
+    const ledgerBalance = round2(
+      ledger.reduce((s, r) => s + (Number(r.credit_amount) || 0) - (Number(r.debit_amount) || 0), 0)
+    );
 
     return res.json({
       success: true,
       data: {
         employee,
+        linked_account: linkedAccount,
+        ledger_balance: ledgerBalance,
         ledger,
         payrolls,
         payments,

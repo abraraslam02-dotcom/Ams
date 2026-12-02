@@ -344,7 +344,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       if ((res as any)?.dbResetEpoch) {
         await offlineStorage.purgeBusinessDataForReset(String((res as any).dbResetEpoch));
       }
-      await offlineSyncManager.syncNow({ manualTrigger: true }).catch(() => {});
+      await offlineSyncManager.refreshPendingCount().catch(() => {});
       setSuccessMsg(res.message);
       setRestoreTarget(null);
       setRestoreConfirmText('');

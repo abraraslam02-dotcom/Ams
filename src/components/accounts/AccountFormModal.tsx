@@ -25,6 +25,7 @@ import { TownRecord, TownAreaRecord } from '../../types/supply';
 import { api } from '../../services/api';
 import { NumericInput } from '../common/NumericInput';
 import { PartyCitySelect } from './PartyCitySelect';
+import { PartyTownSelect } from './PartyTownSelect';
 
 interface AccountFormModalProps {
   isOpen: boolean;
@@ -110,7 +111,7 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
   const [salesmenList, setSalesmenList] = useState<SalesmanOption[]>([]);
   const [loadingTerritory, setLoadingTerritory] = useState<boolean>(false);
 
-  // Fetch active Towns, Areas, and Salesmen
+  // Fetch active Towns, Cities, Areas, and Salesmen
   useEffect(() => {
     if (!isOpen) return;
     let isMounted = true;
@@ -118,13 +119,49 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
 
     Promise.all([
       api.getSupplyTowns().catch(() => ({ towns: [], areas: [] })),
+      api.getPartyCities().catch(() => ({ cities: [] })),
       api.getSupplySalesmen({ status: 'ALL' }).catch(() => ({ salesmen: [] })),
     ])
-      .then(([townsRes, salesmenRes]) => {
+      .then(([townsRes, citiesRes, salesmenRes]) => {
         if (!isMounted) return;
-        if (Array.isArray(townsRes?.towns)) {
-          setTownsList(townsRes.towns.filter((t: TownRecord) => t.status === 'Active'));
+        const baseTowns: TownRecord[] = Array.isArray(townsRes?.towns)
+          ? townsRes.towns.filter((t: TownRecord) => t.status === 'Active')
+          : [];
+        const seenTownNames = new Set(
+          baseTowns.map((t) => String(t.town_name || '').trim().toLowerCase()).filter(Boolean)
+        );
+        let fallbackId = baseTowns.reduce((m, t) => Math.max(m, Number(t.id || 0)), 0);
+        const extraCities: string[] = Array.isArray(citiesRes?.cities) ? citiesRes.cities : [];
+        for (const cName of extraCities) {
+          const clean = String(cName || '').trim().replace(/\s+/g, ' ');
+          if (!clean || seenTownNames.has(clean.toLowerCase())) continue;
+          seenTownNames.add(clean.toLowerCase());
+          fallbackId += 1;
+          baseTowns.push({
+            id: fallbackId,
+            town_code: `TWN-${String(fallbackId).padStart(3, '0')}`,
+            town_name: clean,
+            status: 'Active',
+            notes: '',
+            areas: [],
+            assigned_salesmen: [],
+            parties: [],
+            total_parties: 0,
+            total_areas: 0,
+            total_supply_amount: 0,
+            total_return_amount: 0,
+            total_sales_amount: 0,
+            total_recovery_amount: 0,
+            outstanding_balance: 0,
+          });
         }
+        baseTowns.sort((a, b) =>
+          String(a.town_name || '').localeCompare(String(b.town_name || ''), undefined, {
+            sensitivity: 'base',
+          })
+        );
+        setTownsList(baseTowns);
+
         if (Array.isArray(townsRes?.areas)) {
           setAreasList(townsRes.areas.filter((a: TownAreaRecord) => a.status === 'Active'));
         }
@@ -219,6 +256,23 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
     setFormError(null);
   }, [editingAccount, defaultParentAccount, isOpen, fetchNextCode]);
 
+  // Match existing editing account town_name to town_id if town_id wasn't set
+  useEffect(() => {
+    if (!isOpen || townsList.length === 0) return;
+    if (!formData.town_id && formData.town_name) {
+      const matched = townsList.find(
+        (t) => t.town_name.trim().toLowerCase() === formData.town_name!.trim().toLowerCase()
+      );
+      if (matched) {
+        setFormData((prev) => ({
+          ...prev,
+          town_id: matched.id,
+          town_name: matched.town_name,
+        }));
+      }
+    }
+  }, [isOpen, townsList, formData.town_id, formData.town_name]);
+
   // Dependent areas: strictly filtered by the currently selected Town ID
   const availableAreasForTown = useMemo(() => {
     if (!formData.town_id) return [];
@@ -227,8 +281,8 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
     );
   }, [areasList, formData.town_id]);
 
-  const handleTownChange = (selectedTownIdStr: string) => {
-    if (!selectedTownIdStr) {
+  const handleSelectTownRecord = (matchedTown: TownRecord | null) => {
+    if (!matchedTown) {
       setFormData((prev) => ({
         ...prev,
         town_id: null,
@@ -239,16 +293,11 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
       return;
     }
 
-    const tId = parseInt(selectedTownIdStr, 10);
-    const matchedTown = townsList.find((t) => t.id === tId);
-    if (!matchedTown) return;
-
-    // Verify whether existing selected area belongs to the new town
+    const tId = Number(matchedTown.id);
     const areaBelongsToNewTown = areasList.some(
       (a) => a.id === formData.area_id && Number(a.town_id) === tId
     );
 
-    // Auto-suggest town's assigned salesman if account does not have one yet
     let autoSalesmanId = formData.assigned_salesman_id;
     let autoSalesmanName = formData.assigned_salesman_name;
     if (
@@ -264,7 +313,11 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
       ...prev,
       town_id: tId,
       town_name: matchedTown.town_name,
-      city: matchedTown.town_name, // keep city consistent with selected town
+      city:
+        !prev.city ||
+        prev.city.trim().toLowerCase() === (prev.town_name || '').trim().toLowerCase()
+          ? matchedTown.town_name
+          : prev.city,
       area_id: areaBelongsToNewTown ? prev.area_id : null,
       area_name: areaBelongsToNewTown ? prev.area_name : '',
       assigned_salesman_id: autoSalesmanId,
@@ -750,30 +803,44 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-              {/* Town Dropdown */}
+              {/* Town Dropdown (Searchable + Inline Add New Town) */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <label className="block text-xs font-semibold text-slate-700">
-                    Town Master <span className="text-emerald-600 font-bold">*</span>
+                    Town <span className="text-emerald-600 font-bold">*</span>
                   </label>
-                  {loadingTerritory && (
+                  {loadingTerritory ? (
                     <span className="text-[10px] text-slate-400 animate-pulse">Loading towns...</span>
+                  ) : (
+                    <span className="text-[10px] text-slate-500">{townsList.length} Town(s)</span>
                   )}
                 </div>
-                <select
-                  value={formData.town_id ?? ''}
-                  onChange={(e) => handleTownChange(e.target.value)}
-                  className="w-full px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                >
-                  <option value="">— Select Town (Town Master) —</option>
-                  {townsList.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      [{t.town_code}] {t.town_name} {t.areas?.length ? `(${t.areas.length} Areas)` : ''}
-                    </option>
-                  ))}
-                </select>
+                <PartyTownSelect
+                  towns={townsList}
+                  selectedTownId={formData.town_id}
+                  selectedTownName={formData.town_name || ''}
+                  onSelectTown={handleSelectTownRecord}
+                  onTownCreated={(newTown) => {
+                    setTownsList((prev) => {
+                      if (
+                        prev.some(
+                          (t) =>
+                            t.town_name.trim().toLowerCase() ===
+                            newTown.town_name.trim().toLowerCase()
+                        )
+                      ) {
+                        return prev;
+                      }
+                      return [...prev, newTown].sort((a, b) =>
+                        a.town_name.localeCompare(b.town_name, undefined, { sensitivity: 'base' })
+                      );
+                    });
+                  }}
+                  loading={loadingTerritory}
+                  placeholder="Search or select town..."
+                />
                 <p className="text-[10px] text-slate-500">
-                  Defines the primary delivery and booking town.
+                  Search existing towns or click &quot;Add New Town&quot; to add one immediately.
                 </p>
               </div>
 
@@ -922,14 +989,13 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
               </div>
 
               <div className="space-y-1">
-                <label className="block text-xs font-semibold text-slate-700">City / Town Name</label>
+                <label className="block text-xs font-semibold text-slate-700">City</label>
                 <PartyCitySelect
                   value={formData.city || ''}
                   onChange={(cityVal) =>
                     setFormData((prev) => ({
                       ...prev,
                       city: cityVal,
-                      town_name: prev.town_name || cityVal,
                     }))
                   }
                   placeholder="Search or select city..."
@@ -955,10 +1021,10 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
               <div className="flex items-center justify-between">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-amber-950 flex items-center gap-1.5">
                   <Building2 className="w-4 h-4 text-amber-700" />
-                  <span>5. Supplier Tax & Advance Tax Filer Settings (FBR Pakistan)</span>
+                  <span>5. Customer / Supplier Tax & Filer Exemption Settings (FBR Pakistan)</span>
                 </h4>
                 <span className="text-[11px] font-semibold text-amber-800 bg-amber-100 px-2.5 py-0.5 rounded-full border border-amber-200">
-                  Auto-selects Advance Tax Rate on Purchase Invoices
+                  Applies to Sales & Purchase Invoices (Exempt = 0% Tax)
                 </span>
               </div>
 

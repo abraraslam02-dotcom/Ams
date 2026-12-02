@@ -303,7 +303,7 @@ accountsRouter.get('/groups', (_req: Request, res: Response) => {
 });
 
 /**
- * Normalizes a city name by trimming and collapsing multiple internal spaces.
+ * Normalizes a city or town name by trimming and collapsing multiple internal spaces.
  */
 function normalizeCityName(raw: unknown): string {
   return String(raw || '')
@@ -312,9 +312,65 @@ function normalizeCityName(raw: unknown): string {
 }
 
 /**
- * Ensures the persistent cities table exists and is non-destructively synced
+ * Normalizes filer_status case-insensitively so 'Exempt', 'exempt', 'Tax Exempt', 'Tax Exempted'
+ * always resolve to 'Exempt'.
+ */
+export function normalizeFilerStatusValue(
+  raw: unknown,
+  fallback: 'Filer' | 'Non-Filer' | 'Exempt' = 'Filer'
+): 'Filer' | 'Non-Filer' | 'Exempt' {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return fallback;
+  }
+  const s = String(raw).trim();
+  if (/exempt/i.test(s)) return 'Exempt';
+  if (/non[-_\s]*filer/i.test(s)) return 'Non-Filer';
+  if (/^filer$/i.test(s)) return 'Filer';
+  return fallback;
+}
+
+/**
+ * Ensures a town exists in the `towns` table by name (case-insensitive) and returns its { id, town_name }.
+ */
+export function ensureTownRecord(
+  db: ReturnType<typeof getDatabase>,
+  rawTownName: unknown
+): { id: number; town_name: string } | null {
+  const clean = normalizeCityName(rawTownName);
+  if (!clean) return null;
+
+  const existing = db
+    .prepare('SELECT id, town_name, status FROM towns WHERE LOWER(TRIM(town_name)) = LOWER(?)')
+    .get(clean) as { id: number; town_name: string; status: string } | undefined;
+
+  if (existing) {
+    if (existing.status !== 'Active') {
+      db.prepare("UPDATE towns SET status = 'Active' WHERE id = ?").run(existing.id);
+    }
+    return { id: existing.id, town_name: existing.town_name };
+  }
+
+  const maxRow = db
+    .prepare('SELECT COALESCE(MAX(id), 0) as max_id, COUNT(*) as cnt FROM towns')
+    .get() as { max_id: number; cnt: number };
+  let nextNum = Math.max((maxRow?.max_id || 0) + 1, (maxRow?.cnt || 0) + 1);
+  let townCode = `TWN-${String(nextNum).padStart(3, '0')}`;
+  while (db.prepare('SELECT id FROM towns WHERE UPPER(town_code) = UPPER(?)').get(townCode)) {
+    nextNum++;
+    townCode = `TWN-${String(nextNum).padStart(3, '0')}`;
+  }
+
+  const info = db
+    .prepare("INSERT INTO towns (town_code, town_name, status) VALUES (?, ?, 'Active')")
+    .run(townCode, clean);
+
+  return { id: Number(info.lastInsertRowid), town_name: clean };
+}
+
+/**
+ * Ensures the persistent cities table and towns table exist and are non-destructively synced
  * with existing party records (accounts.city, accounts.town_name) and towns.
- * Never modifies or deletes any existing party records.
+ * Never deletes any existing party or town records.
  */
 export function ensureCitiesTableAndSync(db: ReturnType<typeof getDatabase>): void {
   db.exec(`
@@ -326,23 +382,52 @@ export function ensureCitiesTableAndSync(db: ReturnType<typeof getDatabase>): vo
     );
   `);
 
-  const existingPartyCities = db
+  const existingNames = db
     .prepare(
       `SELECT DISTINCT TRIM(city) as c FROM accounts WHERE city IS NOT NULL AND TRIM(city) != ''
        UNION
        SELECT DISTINCT TRIM(town_name) as c FROM accounts WHERE town_name IS NOT NULL AND TRIM(town_name) != ''
        UNION
-       SELECT DISTINCT TRIM(town_name) as c FROM towns WHERE town_name IS NOT NULL AND TRIM(town_name) != ''`
+       SELECT DISTINCT TRIM(town_name) as c FROM towns WHERE town_name IS NOT NULL AND TRIM(town_name) != ''
+       UNION
+       SELECT DISTINCT TRIM(city_name) as c FROM cities WHERE city_name IS NOT NULL AND TRIM(city_name) != ''`
     )
     .all() as Array<{ c: string }>;
 
-  const insertCity = db.prepare('INSERT OR IGNORE INTO cities (city_name, status) VALUES (?, \'Active\')');
-  for (const row of existingPartyCities) {
+  const insertCity = db.prepare("INSERT OR IGNORE INTO cities (city_name, status) VALUES (?, 'Active')");
+  for (const row of existingNames) {
     const clean = normalizeCityName(row.c);
     if (clean) {
       insertCity.run(clean);
+      ensureTownRecord(db, clean);
     }
   }
+
+  // Non-destructively backfill missing city or town_name/town_id on existing accounts where one is set and the other is blank
+  db.prepare(`
+    UPDATE accounts
+    SET city = TRIM(town_name)
+    WHERE (city IS NULL OR TRIM(city) = '')
+      AND town_name IS NOT NULL AND TRIM(town_name) != ''
+  `).run();
+
+  db.prepare(`
+    UPDATE accounts
+    SET town_name = TRIM(city)
+    WHERE (town_name IS NULL OR TRIM(town_name) = '')
+      AND city IS NOT NULL AND TRIM(city) != ''
+  `).run();
+
+  db.prepare(`
+    UPDATE accounts
+    SET town_id = (
+      SELECT t.id FROM towns t
+      WHERE LOWER(TRIM(t.town_name)) = LOWER(TRIM(COALESCE(NULLIF(accounts.town_name, ''), accounts.city)))
+      LIMIT 1
+    )
+    WHERE town_id IS NULL
+      AND COALESCE(NULLIF(TRIM(town_name), ''), NULLIF(TRIM(city), '')) IS NOT NULL
+  `).run();
 }
 
 /**
@@ -380,7 +465,7 @@ function getDeduplicatedCities(db: ReturnType<typeof getDatabase>): string[] {
 }
 
 /**
- * Permanently records a city name in the cities table (if not already present)
+ * Permanently records a city/town name in both the cities and towns tables (if not already present)
  * without modifying any existing party records.
  */
 function registerCityIfNew(db: ReturnType<typeof getDatabase>, rawCity: unknown): string | null {
@@ -392,12 +477,12 @@ function registerCityIfNew(db: ReturnType<typeof getDatabase>, rawCity: unknown)
     .prepare('SELECT city_name FROM cities WHERE LOWER(TRIM(city_name)) = LOWER(?)')
     .get(clean) as { city_name: string } | undefined;
 
-  if (existing) {
-    return existing.city_name;
+  const finalName = existing ? existing.city_name : clean;
+  if (!existing) {
+    db.prepare("INSERT OR IGNORE INTO cities (city_name, status) VALUES (?, 'Active')").run(finalName);
   }
-
-  db.prepare("INSERT OR IGNORE INTO cities (city_name, status) VALUES (?, 'Active')").run(clean);
-  return clean;
+  ensureTownRecord(db, finalName);
+  return finalName;
 }
 
 /**
@@ -448,28 +533,14 @@ accountsRouter.post('/cities', (req: Request, res: Response) => {
       });
     }
 
-    db.prepare("INSERT INTO cities (city_name, status) VALUES (?, 'Active')").run(cleanCity);
-
-    // Also keep towns table synced if not present so supply/town filters stay consistent
-    const existingTown = db
-      .prepare('SELECT id FROM towns WHERE LOWER(TRIM(town_name)) = LOWER(?)')
-      .get(cleanCity);
-    if (!existingTown) {
-      const countRow = db.prepare('SELECT COUNT(*) as c FROM towns').get() as { c: number };
-      const townCode = `TWN-${String((countRow?.c || 0) + 1).padStart(3, '0')}`;
-      try {
-        db.prepare(
-          "INSERT OR IGNORE INTO towns (town_code, town_name, status) VALUES (?, ?, 'Active')"
-        ).run(townCode, cleanCity);
-      } catch {
-        // Ignore if town_code collision
-      }
-    }
+    db.prepare("INSERT OR IGNORE INTO cities (city_name, status) VALUES (?, 'Active')").run(cleanCity);
+    const townRec = ensureTownRecord(db, cleanCity);
 
     const updatedCities = getDeduplicatedCities(db);
     return res.status(201).json({
       success: true,
       city: cleanCity,
+      town: townRec,
       cities: updatedCities,
       message: `City "${cleanCity}" added successfully.`,
     });
@@ -543,6 +614,7 @@ accountsRouter.get('/check-code/:code', (req: Request, res: Response) => {
 accountsRouter.get('/', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
+    ensureCitiesTableAndSync(db);
     const {
       q,
       mainGroup,
@@ -1123,8 +1195,8 @@ accountsRouter.post('/', (req: Request, res: Response) => {
     const openType: 'Debit' | 'Credit' = opening_balance_type === 'Credit' ? 'Credit' : 'Debit';
     const credLimit = Math.max(0, Math.round((parseFloat(credit_limit) || 0) * 100) / 100);
     const accStatus: 'Active' | 'Inactive' = status === 'Inactive' ? 'Inactive' : 'Active';
-    const validFiler: 'Filer' | 'Non-Filer' | 'Exempt' =
-      ['Filer', 'Non-Filer', 'Exempt'].includes(filer_status) ? filer_status : 'Filer';
+    const validFiler: 'Filer' | 'Non-Filer' | 'Exempt' = normalizeFilerStatusValue(filer_status, 'Filer');
+    const cleanCity = normalizeCityName(city);
 
     const cleanAccountType = resolveCanonicalAccountType(cleanGroup, req.body.account_type, main_group);
 
@@ -1161,7 +1233,7 @@ accountsRouter.post('/', (req: Request, res: Response) => {
       validFiler,
       tax_registration_details ? String(tax_registration_details).trim() : null,
       address ? String(address).trim() : null,
-      city ? String(city).trim() : null,
+      cleanCity || null,
       credLimit,
       accStatus,
       notes ? String(notes).trim() : null
@@ -1169,7 +1241,7 @@ accountsRouter.post('/', (req: Request, res: Response) => {
 
     const newId = Number(result.lastInsertRowid);
     let townId: number | null = req.body.town_id ? parseInt(String(req.body.town_id), 10) : null;
-    let townName = String(req.body.town_name || '').trim();
+    let townName = normalizeCityName(req.body.town_name);
     let areaId: number | null = req.body.area_id ? parseInt(String(req.body.area_id), 10) : null;
     let areaName = String(req.body.area_name || '').trim();
     let salesmanId: number | null = req.body.assigned_salesman_id ? parseInt(String(req.body.assigned_salesman_id), 10) : null;
@@ -1179,10 +1251,16 @@ accountsRouter.post('/', (req: Request, res: Response) => {
       const t = db.prepare('SELECT id, town_name FROM towns WHERE id = ?').get(townId) as { id: number; town_name: string } | undefined;
       if (t) townName = t.town_name;
     } else if (townName) {
-      const t = db.prepare('SELECT id, town_name FROM towns WHERE LOWER(town_name) = LOWER(?)').get(townName) as { id: number; town_name: string } | undefined;
-      if (t) {
-        townId = t.id;
-        townName = t.town_name;
+      const ensured = ensureTownRecord(db, townName);
+      if (ensured) {
+        townId = ensured.id;
+        townName = ensured.town_name;
+      }
+    } else if (cleanCity) {
+      const ensured = ensureTownRecord(db, cleanCity);
+      if (ensured) {
+        townId = ensured.id;
+        townName = ensured.town_name;
       }
     }
 
@@ -1215,28 +1293,30 @@ accountsRouter.post('/', (req: Request, res: Response) => {
       }
     }
 
+    const finalCity = cleanCity || townName || null;
+    const finalTownName = townName || cleanCity || null;
+
     db.prepare(`
       UPDATE accounts SET
         town_id = ?,
         town_name = ?,
-        city = COALESCE(NULLIF(?, ''), city),
+        city = ?,
         area_id = ?,
         area_name = ?,
         assigned_salesman_id = ?,
         assigned_salesman_name = ?
       WHERE id = ?
-    `).run(townId, townName || null, townName || null, areaId, areaName || null, salesmanId, salesmanName || null, newId);
+    `).run(townId, finalTownName, finalCity, areaId, areaName || null, salesmanId, salesmanName || null, newId);
 
     if (salesmanId) {
       db.prepare(
         'INSERT OR REPLACE INTO salesman_parties (salesman_id, party_account_id, party_name, town_name, area_name) VALUES (?, ?, ?, ?, ?)'
-      ).run(salesmanId, newId, String(account_name).trim(), townName || '', areaName || '');
+      ).run(salesmanId, newId, String(account_name).trim(), finalTownName || '', areaName || '');
       refreshSalesmanPartiesJson(db, salesmanId);
     }
 
-    if (city || townName) {
-      registerCityIfNew(db, city || townName);
-    }
+    if (finalCity) registerCityIfNew(db, finalCity);
+    if (finalTownName && finalTownName !== finalCity) registerCityIfNew(db, finalTownName);
 
     recalculateAccountBalance(newId);
 
@@ -1381,16 +1461,12 @@ accountsRouter.put('/:id', (req: Request, res: Response) => {
     const accStatus: 'Active' | 'Inactive' =
       status !== undefined ? (status === 'Inactive' ? 'Inactive' : 'Active') : existing.status;
     const nextFilerStatus: 'Filer' | 'Non-Filer' | 'Exempt' =
-      filer_status !== undefined && ['Filer', 'Non-Filer', 'Exempt'].includes(filer_status)
-        ? filer_status
-        : existing.filer_status || 'Filer';
+      filer_status !== undefined
+        ? normalizeFilerStatusValue(filer_status, normalizeFilerStatusValue(existing.filer_status, 'Filer'))
+        : normalizeFilerStatusValue(existing.filer_status, 'Filer');
 
-    const resolvedTown =
-      req.body.town_name !== undefined
-        ? String(req.body.town_name || '').trim()
-        : city !== undefined
-        ? String(city || '').trim()
-        : String(existing.city || '');
+    const explicitCity = city !== undefined ? normalizeCityName(city) : undefined;
+    const explicitTownName = req.body.town_name !== undefined ? normalizeCityName(req.body.town_name) : undefined;
 
     const nextAccountGroup =
       account_group !== undefined ? String(account_group).trim() : existing.account_group;
@@ -1399,6 +1475,71 @@ accountsRouter.put('/:id', (req: Request, res: Response) => {
       req.body.account_type,
       nextMainGroup
     );
+
+    // Update Town, Area and Salesman assignments
+    let nextTownId = req.body.town_id !== undefined ? (req.body.town_id ? parseInt(String(req.body.town_id), 10) : null) : existing.town_id;
+    let nextTownName =
+      explicitTownName !== undefined
+        ? explicitTownName
+        : normalizeCityName(existing.town_name) || explicitCity || normalizeCityName(existing.city) || '';
+    let nextAreaId = req.body.area_id !== undefined ? (req.body.area_id ? parseInt(String(req.body.area_id), 10) : null) : existing.area_id;
+    let nextAreaName = req.body.area_name !== undefined ? String(req.body.area_name || '').trim() : (existing.area_name || '');
+    let nextSalesmanId = req.body.assigned_salesman_id !== undefined ? (req.body.assigned_salesman_id ? parseInt(String(req.body.assigned_salesman_id), 10) : null) : existing.assigned_salesman_id;
+    let nextSalesmanName = req.body.assigned_salesman_name !== undefined ? String(req.body.assigned_salesman_name || '').trim() : (existing.assigned_salesman_name || '');
+
+    if (nextTownId) {
+      const t = db.prepare('SELECT id, town_name FROM towns WHERE id = ?').get(nextTownId) as { id: number; town_name: string } | undefined;
+      if (t) nextTownName = t.town_name;
+    } else if (nextTownName) {
+      const ensured = ensureTownRecord(db, nextTownName);
+      if (ensured) {
+        nextTownId = ensured.id;
+        nextTownName = ensured.town_name;
+      }
+    }
+
+    const finalCity =
+      explicitCity !== undefined
+        ? explicitCity || nextTownName || normalizeCityName(existing.city) || ''
+        : normalizeCityName(existing.city) || nextTownName || '';
+    const finalTownName = nextTownName || finalCity || normalizeCityName(existing.town_name) || '';
+
+    if (!nextTownId && finalTownName) {
+      const ensured = ensureTownRecord(db, finalTownName);
+      if (ensured) {
+        nextTownId = ensured.id;
+      }
+    }
+
+    if (nextAreaId) {
+      const a = db.prepare('SELECT id, area_name, town_id, town_name FROM town_areas WHERE id = ?').get(nextAreaId) as { id: number; area_name: string; town_id: number; town_name: string } | undefined;
+      if (a) {
+        nextAreaName = a.area_name;
+        if (!nextTownId) {
+          nextTownId = a.town_id;
+        }
+      }
+    } else if (nextAreaName && nextTownId) {
+      const a = db.prepare('SELECT id, area_name FROM town_areas WHERE town_id = ? AND LOWER(area_name) = LOWER(?)').get(nextTownId, nextAreaName) as { id: number; area_name: string } | undefined;
+      if (a) {
+        nextAreaId = a.id;
+        nextAreaName = a.area_name;
+      }
+    }
+
+    if (nextSalesmanId) {
+      const s = db
+        .prepare("SELECT id, COALESCE(NULLIF(TRIM(full_name), ''), name) as full_name FROM salesmen WHERE id = ?")
+        .get(nextSalesmanId) as { id: number; full_name: string } | undefined;
+      if (s) {
+        nextSalesmanName = s.full_name;
+      } else {
+        nextSalesmanId = null;
+        nextSalesmanName = '';
+      }
+    } else {
+      nextSalesmanName = '';
+    }
 
     db.prepare(`
       UPDATE accounts SET
@@ -1420,7 +1561,12 @@ accountsRouter.put('/:id', (req: Request, res: Response) => {
         tax_registration_details = ?,
         address = ?,
         city = ?,
+        town_id = ?,
         town_name = ?,
+        area_id = ?,
+        area_name = ?,
+        assigned_salesman_id = ?,
+        assigned_salesman_name = ?,
         credit_limit = ?,
         status = ?,
         notes = ?,
@@ -1448,79 +1594,21 @@ accountsRouter.put('/:id', (req: Request, res: Response) => {
           : null
         : existing.tax_registration_details,
       address !== undefined ? (address ? String(address).trim() : null) : existing.address,
-      resolvedTown || null,
-      resolvedTown,
+      finalCity || null,
+      nextTownId,
+      finalTownName || null,
+      nextAreaId,
+      nextAreaName || null,
+      nextSalesmanId,
+      nextSalesmanName || null,
       credLimit,
       accStatus,
       notes !== undefined ? (notes ? String(notes).trim() : null) : existing.notes,
       id
     );
 
-    // Update Town, Area and Salesman assignments
-    let nextTownId = req.body.town_id !== undefined ? (req.body.town_id ? parseInt(String(req.body.town_id), 10) : null) : existing.town_id;
-    let nextTownName = req.body.town_name !== undefined ? String(req.body.town_name || '').trim() : (existing.town_name || resolvedTown || '');
-    let nextAreaId = req.body.area_id !== undefined ? (req.body.area_id ? parseInt(String(req.body.area_id), 10) : null) : existing.area_id;
-    let nextAreaName = req.body.area_name !== undefined ? String(req.body.area_name || '').trim() : (existing.area_name || '');
-    let nextSalesmanId = req.body.assigned_salesman_id !== undefined ? (req.body.assigned_salesman_id ? parseInt(String(req.body.assigned_salesman_id), 10) : null) : existing.assigned_salesman_id;
-    let nextSalesmanName = req.body.assigned_salesman_name !== undefined ? String(req.body.assigned_salesman_name || '').trim() : (existing.assigned_salesman_name || '');
-
-    if (nextTownId) {
-      const t = db.prepare('SELECT id, town_name FROM towns WHERE id = ?').get(nextTownId) as { id: number; town_name: string } | undefined;
-      if (t) nextTownName = t.town_name;
-    } else if (nextTownName) {
-      const t = db.prepare('SELECT id, town_name FROM towns WHERE LOWER(town_name) = LOWER(?)').get(nextTownName) as { id: number; town_name: string } | undefined;
-      if (t) {
-        nextTownId = t.id;
-        nextTownName = t.town_name;
-      }
-    }
-
-    if (nextAreaId) {
-      const a = db.prepare('SELECT id, area_name, town_id, town_name FROM town_areas WHERE id = ?').get(nextAreaId) as { id: number; area_name: string; town_id: number; town_name: string } | undefined;
-      if (a) {
-        nextAreaName = a.area_name;
-        if (!nextTownId) {
-          nextTownId = a.town_id;
-          nextTownName = a.town_name;
-        }
-      }
-    } else if (nextAreaName && nextTownId) {
-      const a = db.prepare('SELECT id, area_name FROM town_areas WHERE town_id = ? AND LOWER(area_name) = LOWER(?)').get(nextTownId, nextAreaName) as { id: number; area_name: string } | undefined;
-      if (a) {
-        nextAreaId = a.id;
-        nextAreaName = a.area_name;
-      }
-    }
-
-    if (nextSalesmanId) {
-      const s = db
-        .prepare("SELECT id, COALESCE(NULLIF(TRIM(full_name), ''), name) as full_name FROM salesmen WHERE id = ?")
-        .get(nextSalesmanId) as { id: number; full_name: string } | undefined;
-      if (s) {
-        nextSalesmanName = s.full_name;
-      } else {
-        nextSalesmanId = null;
-        nextSalesmanName = '';
-      }
-    } else {
-      nextSalesmanName = '';
-    }
-
-    db.prepare(`
-      UPDATE accounts SET
-        town_id = ?,
-        town_name = ?,
-        city = COALESCE(NULLIF(?, ''), city),
-        area_id = ?,
-        area_name = ?,
-        assigned_salesman_id = ?,
-        assigned_salesman_name = ?
-      WHERE id = ?
-    `).run(nextTownId, nextTownName || null, nextTownName || null, nextAreaId, nextAreaName || null, nextSalesmanId, nextSalesmanName || null, id);
-
-    if (resolvedTown || nextTownName) {
-      registerCityIfNew(db, resolvedTown || nextTownName);
-    }
+    if (finalCity) registerCityIfNew(db, finalCity);
+    if (finalTownName && finalTownName !== finalCity) registerCityIfNew(db, finalTownName);
 
     const prevSalesmanId = existing.assigned_salesman_id ? Number(existing.assigned_salesman_id) : null;
     if (prevSalesmanId && prevSalesmanId !== (nextSalesmanId ? Number(nextSalesmanId) : null)) {
@@ -1798,9 +1886,9 @@ accountsRouter.post('/bulk-import', (req: Request, res: Response) => {
           account_code, account_name, main_group, account_group, account_type, parent_account_id,
           opening_balance, opening_balance_type,
           total_debit, total_credit, current_balance, current_balance_type,
-          contact_person, phone, email, ntn_cnic, address, city, credit_limit,
+          contact_person, phone, email, ntn_cnic, filer_status, address, city, town_id, town_name, credit_limit,
           is_system_account, status, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
       `);
       const updateStmt = db.prepare(`
         UPDATE accounts SET
@@ -1815,8 +1903,11 @@ accountsRouter.post('/bulk-import', (req: Request, res: Response) => {
           phone = ?,
           email = ?,
           ntn_cnic = ?,
+          filer_status = ?,
           address = ?,
           city = ?,
+          town_id = ?,
+          town_name = ?,
           credit_limit = ?,
           status = ?,
           notes = ?,
@@ -1842,6 +1933,16 @@ accountsRouter.post('/bulk-import', (req: Request, res: Response) => {
           String(acc.status || 'Active').toLowerCase() === 'inactive' ? 'Inactive' : 'Active';
         const impGroup = String(acc.account_group).trim();
         const impType = resolveCanonicalAccountType(impGroup, acc.account_type, acc.main_group);
+        const impFiler = normalizeFilerStatusValue(acc.filer_status, 'Filer');
+        const impCity = normalizeCityName(acc.city) || normalizeCityName(acc.town_name);
+        const impTownName = normalizeCityName(acc.town_name) || impCity;
+        let impTownId: number | null = null;
+        if (impCity) registerCityIfNew(db, impCity);
+        if (impTownName) {
+          const ensuredTown = ensureTownRecord(db, impTownName);
+          if (ensuredTown) impTownId = ensuredTown.id;
+          if (impTownName !== impCity) registerCityIfNew(db, impTownName);
+        }
 
         if (existing) {
           if (updateExisting) {
@@ -1857,8 +1958,11 @@ accountsRouter.post('/bulk-import', (req: Request, res: Response) => {
               acc.phone ? String(acc.phone).trim() : null,
               acc.email ? String(acc.email).trim() : null,
               acc.ntn_cnic ? String(acc.ntn_cnic).trim() : null,
+              impFiler,
               acc.address ? String(acc.address).trim() : null,
-              acc.city ? String(acc.city).trim() : null,
+              impCity || null,
+              impTownId,
+              impTownName || null,
               credLimit,
               status,
               acc.notes ? String(acc.notes).trim() : null,
@@ -1885,8 +1989,11 @@ accountsRouter.post('/bulk-import', (req: Request, res: Response) => {
             acc.phone ? String(acc.phone).trim() : null,
             acc.email ? String(acc.email).trim() : null,
             acc.ntn_cnic ? String(acc.ntn_cnic).trim() : null,
+            impFiler,
             acc.address ? String(acc.address).trim() : null,
-            acc.city ? String(acc.city).trim() : null,
+            impCity || null,
+            impTownId,
+            impTownName || null,
             credLimit,
             status,
             acc.notes ? String(acc.notes).trim() : null

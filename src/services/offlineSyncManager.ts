@@ -153,13 +153,10 @@ class OfflineSyncManager {
         this.syncStatus = 'synced';
       }
     }
-    if (this.isOnline) {
-      this.scheduleAutoSync(1200);
-    }
     this.notify();
   }
 
-  /** Automatic synchronization is deliberately disabled. Sync runs only from an explicit user action. */
+  /** Automatic synchronization is deliberately disabled. Sync runs only from an explicit Super Admin action. */
   public scheduleAutoSync(_delayMs = 4000): void {
     if (this.syncTimer) {
       clearTimeout(this.syncTimer);
@@ -189,7 +186,6 @@ class OfflineSyncManager {
             ? 'pending_sync'
             : 'synced';
       }
-      this.scheduleAutoSync(1500);
       this.notify();
     });
 
@@ -208,11 +204,8 @@ class OfflineSyncManager {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.isOnline = false;
       this.syncStatus = 'offline';
-    } else {
-      if (this.operatingMode === 'OFFLINE') {
-        this.syncStatus = 'offline';
-      }
-      this.scheduleAutoSync(1200);
+    } else if (this.operatingMode === 'OFFLINE') {
+      this.syncStatus = 'offline';
     }
     this.notify();
   }
@@ -225,6 +218,7 @@ class OfflineSyncManager {
     try {
       const res = await fetch(`/api/system/firebase-sync/export?_t=${Date.now()}`, {
         headers: getStoredAuthHeaders(),
+        credentials: 'include',
         cache: 'no-store',
       });
       if (!res.ok) return;
@@ -271,6 +265,7 @@ class OfflineSyncManager {
         try {
           const fbStatusRes = await fetch(`/api/system/firebase-sync/status?_t=${Date.now()}`, {
             headers: getStoredAuthHeaders(),
+            credentials: 'include',
             cache: 'no-store',
           });
           if (fbStatusRes.ok) {
@@ -287,6 +282,7 @@ class OfflineSyncManager {
               const restoreRes = await fetch('/api/system/firebase-sync/restore', {
                 method: 'POST',
                 headers: getStoredAuthHeaders(),
+                credentials: 'include',
                 cache: 'no-store',
                 body: JSON.stringify({ batches: savedSnapshot.batches }),
               });
@@ -341,6 +337,7 @@ class OfflineSyncManager {
         const res = await fetch('/api/sync/rehydrate', {
           method: 'POST',
           headers: getStoredAuthHeaders(),
+          credentials: 'include',
           cache: 'no-store',
           body: JSON.stringify({
             confirmManualRestore: true,
@@ -385,6 +382,7 @@ class OfflineSyncManager {
         await fetch('/api/sync/register-terminal', {
           method: 'POST',
           headers: getStoredAuthHeaders(),
+          credentials: 'include',
           body: JSON.stringify({
             deviceId: this.deviceId,
             counterName: this.counterName,
@@ -521,7 +519,6 @@ class OfflineSyncManager {
           this.syncStatus = 'sync_error';
         } else if (this.pendingCount > 0) {
           this.syncStatus = 'pending_sync';
-          this.scheduleAutoSync(4000);
         } else {
           this.syncStatus = 'synced';
         }
@@ -841,6 +838,7 @@ class OfflineSyncManager {
       try {
         const statusRes = await fetch(`/api/sync/status?_t=${Date.now()}`, {
           headers: getStoredAuthHeaders(),
+          credentials: 'include',
           cache: 'no-store',
         });
         const statusJson = await statusRes.clone().json().catch(() => null);
@@ -881,6 +879,7 @@ class OfflineSyncManager {
       fetch('/api/sync/register-terminal', {
         method: 'POST',
         headers: getStoredAuthHeaders(),
+        credentials: 'include',
         cache: 'no-store',
         body: JSON.stringify({
           deviceId: this.deviceId,
@@ -900,6 +899,7 @@ class OfflineSyncManager {
         const res = await fetch('/api/sync/push', {
           method: 'POST',
           headers: getStoredAuthHeaders(),
+          credentials: 'include',
           cache: 'no-store',
           body: JSON.stringify({
             deviceId: this.deviceId,
@@ -1028,9 +1028,7 @@ class OfflineSyncManager {
         }
       }
 
-      // Manual Sync only: recover this workstation's locally saved transaction snapshot if the
-      // server container was recreated. This is never run on login, startup, or network reconnect.
-      await this.rehydrateServerFromLocal().catch(() => 0);
+      // Automatic rehydrate is intentionally disabled during syncNow; local pending items were pushed above.
 
       // Step 3: Build protected IDs for ALL remaining pending/unconfirmed/error local records
       const [remainingPending, remainingFailed, postRehydrateSales, postRehydratePurchases, postRehydrateItems, postRehydrateAccounts] =
@@ -1106,6 +1104,7 @@ class OfflineSyncManager {
         )}&last_tombstone_id=${lastTombstoneId}${sinceParam}${resetEpochParam}&_t=${Date.now()}`,
         {
           headers: getStoredAuthHeaders(),
+          credentials: 'include',
           cache: 'no-store',
         }
       );
@@ -1223,6 +1222,15 @@ class OfflineSyncManager {
           }
           if (pullData.advanceTaxSettings) {
             await offlineStorage.cacheApiData('advance_tax_settings', pullData.advanceTaxSettings);
+          }
+          if (
+            pullData.localUdharSnapshot &&
+            !stillQueued.some((q) => q.entity === 'local_udhar')
+          ) {
+            await offlineStorage.setMeta('local_udhar_snapshot', {
+              ...pullData.localUdharSnapshot,
+              updated_at: serverSyncTime,
+            });
           }
 
           // Reconcile sync_queue entries against authoritative Cloud SQL PostgreSQL confirmation state
@@ -1762,7 +1770,7 @@ class OfflineSyncManager {
       success: true,
       voucher_number: voucherNo,
       voucher: record,
-      message: `Voucher #${voucherNo} saved locally (Offline Mode). Will automatically synchronize when online.`,
+      message: `Voucher #${voucherNo} saved locally (Offline Mode). Synchronization runs only on Super Admin Manual Sync.`,
     };
   }
 
