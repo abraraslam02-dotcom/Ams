@@ -3858,6 +3858,15 @@ const TRANSACTION_TABLES_FOR_RESET = [
   'idempotency_keys',
   'whatsapp_log',
   'whatsapp_logs',
+  'committees',
+  'committee_transactions',
+  'daily_invoice_sequences',
+  'item_code_history',
+  'item_code_sequences',
+  'account_code_history',
+  'account_sequences',
+  'pending_cloud_sync_queue',
+  'sync_conflicts',
 ];
 
 const MASTER_TABLES_FOR_COMPLETE_RESET = [
@@ -4244,6 +4253,122 @@ enhancementsRouter.post('/master-reset/execute', authenticateToken, async (req, 
       message: isCompleteReset
         ? `Complete Master Reset (Option B) completed successfully. Pre-reset backup saved as "${preResetBackup.filename}".`
         : `Reset Transactions Only (Option A) completed successfully. Item Master & Accounts Master were preserved. Pre-reset backup saved as "${preResetBackup.filename}".`,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+enhancementsRouter.post('/deep-null-wipe', authenticateToken, async (req, res) => {
+  try {
+    if (!requireSuperAdmin(req, res)) return;
+    const db = getDatabase();
+    const user = getAuthenticatedUser(req);
+
+    let preWipeBackup;
+    try {
+      preWipeBackup = createNumberedAbrarBackup({
+        backupType: 'pre_change',
+        createdBy: user.username,
+        notes: 'Automatic Pre-Deep-Null-Wipe Safety Backup',
+      });
+    } catch (bErr) {
+      return res.status(500).json({
+        success: false,
+        error: `Deep Null Wipe cancelled: Failed to create safety backup: ${bErr instanceof Error ? bErr.message : String(bErr)}`,
+      });
+    }
+
+    db.pragma('foreign_keys = OFF');
+    const deletedSummary: Record<string, number> = {};
+    try {
+      const wipeTx = db.transaction(() => {
+        const allWipeTables = [
+          ...TRANSACTION_TABLES_FOR_RESET,
+          ...MASTER_TABLES_FOR_COMPLETE_RESET,
+        ];
+        for (const tbl of allWipeTables) {
+          const exists = db
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND lower(name)=lower(?)")
+            .get(tbl) as { name: string } | undefined;
+          if (exists) {
+            const cnt = safeCountTable(db, exists.name);
+            db.prepare(`DELETE FROM "${exists.name}"`).run();
+            deletedSummary[exists.name] = cnt;
+          }
+        }
+
+        const accCnt = (
+          db.prepare('SELECT COUNT(*) as cnt FROM accounts WHERE is_system_account = 0').get() as { cnt: number }
+        )?.cnt || 0;
+        db.prepare('DELETE FROM accounts WHERE is_system_account = 0').run();
+        deletedSummary['accounts_non_system'] = accCnt;
+
+        db.prepare(`
+          UPDATE accounts
+          SET total_debit = 0,
+              total_credit = 0,
+              customer_debit = 0,
+              customer_credit = 0,
+              supplier_debit = 0,
+              supplier_credit = 0,
+              current_balance = 0,
+              opening_balance = 0
+        `).run();
+
+        try {
+          db.exec('DELETE FROM sqlite_sequence;');
+        } catch {}
+
+        for (const seqTbl of [
+          'invoice_sequences',
+          'daily_invoice_sequences',
+          'invoice_number_registry',
+          'item_code_history',
+          'item_code_sequences',
+          'account_code_history',
+          'account_sequences',
+          'cash_book_sequences',
+          'salesman_sequences',
+          'employee_sequences',
+        ]) {
+          try {
+            db.exec(`DELETE FROM "${seqTbl}";`);
+          } catch {}
+        }
+      });
+
+      wipeTx();
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+
+    const { epoch: resetEpoch } = bumpDbResetEpoch(db, 'deep_null_wipe');
+
+    writeProtectedAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'DEEP_NULL_WIPE',
+      module: 'Master Reset & Null Wipe',
+      recordReference: preWipeBackup.filename,
+      newValue: { reset_epoch: resetEpoch, pre_wipe_backup: preWipeBackup.filename },
+      ipAddress: req.ip,
+      details: `Executed Deep Null Database Wipe. All transactions, masters, sequences, and committees cleared to null/empty. Safety backup: ${preWipeBackup.filename}`,
+    });
+
+    await resetCloudPersistenceState().catch(() => {});
+    syncRuntimeToSeedDatabase();
+
+    return res.json({
+      success: true,
+      dbResetEpoch: resetEpoch,
+      pre_wipe_backup: preWipeBackup,
+      deleted_summary: deletedSummary,
+      message: `Database successfully cleared to null/empty. All transactions, masters, sequences, and committees wiped. Safety backup saved as "${preWipeBackup.filename}".`,
     });
   } catch (err: unknown) {
     return res.status(500).json({

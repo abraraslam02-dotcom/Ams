@@ -5465,54 +5465,6 @@ export function runMigrations(): MigrationResult {
       `).run();
     }
 
-    // Seed initial committees (BC-001 and BC-002) if none exist
-    const committeeCount = (db.prepare('SELECT COUNT(*) as cnt FROM committees').get() as { cnt: number })?.cnt || 0;
-    if (committeeCount === 0) {
-      const cashAcc = db.prepare("SELECT id, account_name FROM accounts WHERE account_group = 'Cash in Hand' LIMIT 1").get() as { id: number; account_name: string } | undefined;
-      const cashAccId = cashAcc?.id || 1;
-      const cashAccName = cashAcc?.account_name || 'Cash in Hand';
-
-      const insertComm = db.prepare(`
-        INSERT INTO committees (
-          committee_number, committee_name, daily_installment, start_date,
-          total_committee_amount, expected_duration_days, expected_receiving_date,
-          description, payment_account_id, payment_account_name, total_deposited, total_received, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-
-      insertComm.run(
-        'BC-001',
-        'Committee 1',
-        5000,
-        '2026-01-01',
-        0,
-        0,
-        '',
-        'Initial historical committee opening balance',
-        cashAccId,
-        cashAccName,
-        600000,
-        1650000,
-        'Active'
-      );
-
-      insertComm.run(
-        'BC-002',
-        'Committee 2',
-        6000,
-        '2026-01-01',
-        0,
-        0,
-        '',
-        'Initial historical committee opening balance',
-        cashAccId,
-        cashAccName,
-        180000,
-        0,
-        'Active'
-      );
-    }
-
     if (!applied45) {
       db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
         migrationName45,
