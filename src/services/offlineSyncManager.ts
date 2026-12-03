@@ -878,7 +878,10 @@ class OfflineSyncManager {
           }
           throw new Error(msg);
         }
-        if (!statusRes.ok && statusRes.status !== 401) {
+        if (!statusRes.ok) {
+          if (statusRes.status === 401 || statusRes.status === 403) {
+            throw new Error('Sync authorization failed. Please sign in again with an authorized account.');
+          }
           throw new Error(`Server status HTTP ${statusRes.status}`);
         }
         this.serverConnected = true;
@@ -927,8 +930,20 @@ class OfflineSyncManager {
           }),
         });
 
-        if (res.ok) {
-          const data = await res.json();
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) {
+            throw new Error('Sync push was not authorized. Please sign in again with an authorized account.');
+          }
+          throw new Error(`Sync push HTTP ${res.status}; pending local records were kept for retry.`);
+        }
+
+        const data = await res.json().catch(() => null);
+          if (!data || data.success !== true) {
+            const reason = data?.resetEpochMismatch
+              ? 'Database reset version mismatch. Local pending records were preserved; do not reset or clear the local database.'
+              : String(data?.error || 'Server rejected the sync batch. Local pending records were preserved.');
+            throw new Error(reason);
+          }
           const batchCloudConfirmed = Boolean(data.cloudSync?.cloudConfirmed);
           this.quotaExhausted = Boolean(data.cloudSync?.quotaExhausted ?? this.quotaExhausted);
           const serverSyncedStatus: RecordSyncStatus = batchCloudConfirmed
@@ -938,7 +953,18 @@ class OfflineSyncManager {
           if (data.success && Array.isArray(data.results)) {
             for (const resItem of data.results) {
               if (resItem.status === 'dropped_pre_reset') {
-                await offlineStorage.delete('sync_queue', resItem.client_tx_id).catch(() => {});
+                // Keep the local transaction and its queue entry for recovery/review.
+                // A server reset must never silently erase the only local copy.
+                await offlineStorage.updateSyncItemStatus(
+                  resItem.client_tx_id,
+                  'sync_error',
+                  {
+                    error: 'This transaction was created before the server database reset. It remains saved locally and was not uploaded.',
+                    server_persisted: false,
+                    cloud_confirmed: false,
+                  }
+                );
+                syncErrorMsg = 'Some older local transactions need review after a server database reset. They remain saved on this device.';
                 continue;
               }
               const itemCloudConfirmed = Boolean(resItem.cloud_confirmed ?? batchCloudConfirmed);
@@ -1040,10 +1066,6 @@ class OfflineSyncManager {
               }
             }
           }
-        } else if (res.status !== 401) {
-          syncErrorMsg = `Sync push HTTP ${res.status}`;
-          break;
-        }
       }
 
       // Automatic rehydrate is intentionally disabled during syncNow; local pending items were pushed above.
@@ -1270,8 +1292,11 @@ class OfflineSyncManager {
           }
 
             }
-      } else if (pullRes.status !== 401) {
-        syncErrorMsg = `Sync pull HTTP ${pullRes.status}`;
+      } else {
+        if (pullRes.status === 401 || pullRes.status === 403) {
+          throw new Error('Sync pull was not authorized. Please sign in again with an authorized account.');
+        }
+        throw new Error(`Sync pull HTTP ${pullRes.status}; local records remain saved.`);
       }
 
       // Capture a local recovery snapshot only as part of this explicit manual sync operation.
